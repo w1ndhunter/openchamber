@@ -1,0 +1,45 @@
+name: container
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/openchamber
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "value=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=v$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build base
+        run: docker build -t openchamber:base .
+
+      - name: Build and push
+        run: |
+          docker build -f Dockerfile.k8s --build-arg BASE=openchamber:base \
+            -t "$IMAGE:${{ steps.tag.outputs.value }}" \
+            -t "$IMAGE:sha-${GITHUB_SHA:0:12}" .
+          docker push "$IMAGE:${{ steps.tag.outputs.value }}"
+          docker push "$IMAGE:sha-${GITHUB_SHA:0:12}"

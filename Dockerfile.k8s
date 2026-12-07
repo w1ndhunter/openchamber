@@ -1,0 +1,15 @@
+# Adds the tools the Kubernetes deployment needs (read-only cluster access)
+# on top of the image built from the repo Dockerfile.
+ARG BASE=openchamber:base
+FROM ${BASE}
+
+USER root
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl jq \
+  && curl -fsSLo /usr/local/bin/kubectl \
+       https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl \
+  && chmod 0755 /usr/local/bin/kubectl \
+  && apt-get purge -y curl \
+  && apt-get autoremove -y \
+  && rm -rf /var/lib/apt/lists/*
+USER openchamber
