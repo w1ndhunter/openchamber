@@ -104,6 +104,16 @@ export const grantSchema = z.discriminatedUnion('kind', [
     header: grantHeaderSchema,
     source: secretSourceSchema,
   }).strict(),
+  // Basic authentication injected by the corridor for one exact HTTPS host. The space sends its
+  // request unchanged and never holds the token; only the username and where the secret comes
+  // from are remembered.
+  z.object({
+    kind: z.literal('http'),
+    id: grantIdSchema,
+    host: domainSchema,
+    username: z.string().min(1).max(256).regex(/^[^\u0000-\u001f\u007f:]+$/),
+    source: secretSourceSchema,
+  }).strict(),
 ]);
 const MAX_GRANTS = 100;
 

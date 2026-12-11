@@ -150,13 +150,13 @@ describe('gatekeeper channel: control requests', () => {
   });
 
   it('reads what the gatekeeper holds as data: mode, names and grant ids, capped, and never a secret', async () => {
-    const { channel } = channelWith(ok(http(200, JSON.stringify({ mode: 'open', domains: ['a.example.com', 7, {}], grants: ['anthropic', ['x'], 'open-1'], secret: SECRET, pathRules: true, writes: [{ host: 'a.example.com', path: '/a', methods: ['POST'] }] }))));
-    expect(await channel.readPolicy(ID)).toEqual({ mode: 'open', domains: ['a.example.com', '7'], grants: ['anthropic', 'open-1'], writes: [{ host: 'a.example.com', path: '/a', methods: ['POST'] }], denials: [], pathRules: true });
+    const { channel } = channelWith(ok(http(200, JSON.stringify({ mode: 'open', domains: ['a.example.com', 7, {}], grants: ['anthropic', ['x'], 'open-1'], httpGrants: ['http-jira', 9], secret: SECRET, pathRules: true, writes: [{ host: 'a.example.com', path: '/a', methods: ['POST'] }] }))));
+    expect(await channel.readPolicy(ID)).toEqual({ mode: 'open', domains: ['a.example.com', '7'], grants: ['anthropic', 'open-1'], httpGrants: ['http-jira', '9'], writes: [{ host: 'a.example.com', path: '/a', methods: ['POST'] }], denials: [], pathRules: true });
     // A gatekeeper from before path rules says nothing of them, and a path it does send is unread.
     const { channel: old } = channelWith(ok(http(200, '{"mode":"allowlist","domains":[],"grants":[],"writes":[{"host":"a.example.com","methods":["POST"]}]}')));
     expect(await old.readPolicy(ID)).toMatchObject({ writes: [{ host: 'a.example.com', methods: ['POST'] }], pathRules: false });
     const { channel: allowlist } = channelWith(ok(http(200, '{"mode":"anything","domains":[],"grants":[]}')));
-    expect(await allowlist.readPolicy(ID)).toEqual({ mode: 'allowlist', domains: [], grants: [], writes: [], denials: [], pathRules: false });
+    expect(await allowlist.readPolicy(ID)).toEqual({ mode: 'allowlist', domains: [], grants: [], httpGrants: [], writes: [], denials: [], pathRules: false });
     for (const body of ['not json', '[]', '{"grants":"anthropic"}', '{"grants":[]}']) {
       const { channel: broken } = channelWith(ok(http(200, body)));
       await expect(broken.readPolicy(ID)).rejects.toMatchObject({ code: 'gatekeeper_answer_unreadable' });

@@ -3,6 +3,7 @@
 // host remembers, what it announces, and what a failure leaves.
 
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -98,6 +99,7 @@ const journeyWith = ({ readHostLogin = null, hostProviders = undefined, hostCata
     },
     endTurn: async (spaceId) => { calls.push(['endTurn', spaceId]); fail('endTurn'); },
     addGrant: async (spaceId, grant) => { calls.push(['addGrant', spaceId, grant]); fail('addGrant'); if (!held.has(spaceId)) held.set(spaceId, new Set()); held.get(spaceId).add(grant.id); },
+    addHttpGrant: async (spaceId, grant) => { calls.push(['addHttpGrant', spaceId, grant]); fail('addHttpGrant'); if (!held.has(spaceId)) held.set(spaceId, new Set()); held.get(spaceId).add(grant.id); },
     readPolicy: async (spaceId) => { calls.push(['readPolicy', spaceId]); fail('readPolicy'); return { mode: 'allowlist', domains: [], grants: Array.from(held.get(spaceId) ?? []), writes: heldWrites.get(spaceId) ?? [], denials: heldDenials.get(spaceId) ?? [], pathRules: !oldGatekeeper }; },
     readJournal: async (spaceId) => { calls.push(['readJournal', spaceId]); return { records: [], dropped: 0, since: '2026-09-26T10:00:00.000Z' }; },
     forget: (spaceId) => { held.delete(spaceId); heldWrites.delete(spaceId); heldDenials.delete(spaceId); },
@@ -1362,6 +1364,51 @@ describe('the journey: grants', () => {
     await journey.grantAccess(id, { ...docs, id: 'linear', upstream: 'https://mcp.linear.app/mcp', secret: { kind: 'typed', value: KEY } });
     expect(JSON.stringify(records.read(id).record)).not.toContain(KEY);
     await expect(journey.grantAccess(id, { ...docs, secret: { kind: 'env', name: 'NOT_SET' } })).rejects.toMatchObject({ code: 'secret_source_missing' });
+  });
+
+  it('protects one exact host with Basic authentication the space never holds', async () => {
+    const { journey, records, calls, gatekeeper, id } = await ready({ hostEnvironment: { ATLASSIAN_API_TOKEN: ENV_KEY } });
+    const jiraId = `http-${crypto.createHash('sha256').update('jiradg.atlassian.net').digest('hex').slice(0, 16)}`;
+    const jira = { kind: 'http', host: 'jiradg.atlassian.net', username: 'person@example.com', secret: { kind: 'env', name: 'ATLASSIAN_API_TOKEN' } };
+    const given = await journey.grantAccess(id, jira);
+    expect(given.grant).toEqual({ kind: 'http', id: jiraId, host: 'jiradg.atlassian.net', username: 'person@example.com', source: { kind: 'env', name: 'ATLASSIAN_API_TOKEN' }, url: 'https://jiradg.atlassian.net/' });
+    // The corridor is told and nothing inside is: no provider row, and no window route for the host.
+    expect(calls).toEqual([['addHttpGrant', id, { id: jiraId, host: 'jiradg.atlassian.net', username: 'person@example.com', secret: ENV_KEY }]]);
+    expect(JSON.stringify(records.read(id).record)).not.toContain(ENV_KEY);
+    expect(JSON.stringify(await journey.listSpaces({ access: true }))).not.toContain(ENV_KEY);
+    expect((await journey.listSpaces({ access: true }))[0]).toMatchObject({ access: 'granted', needsAccess: [] });
+    await expect(journey.grantAccess(id, { ...jira, host: 'jira.example.com', username: 'a:b' })).rejects.toMatchObject({ code: 'invalid_grant_request' });
+
+    // A typed token is remembered by nobody, so the next start says the host variable's host again and asks for the other.
+    const confluenceId = `http-${crypto.createHash('sha256').update('confdg.atlassian.net').digest('hex').slice(0, 16)}`;
+    await journey.grantAccess(id, { ...jira, host: 'confdg.atlassian.net', secret: { kind: 'typed', value: KEY } });
+    expect(JSON.stringify(records.read(id).record)).not.toContain(KEY);
+
+    await journey.stopSpace(id);
+    gatekeeper.forget(id);
+    calls.splice(0);
+    expect(await journey.startSpace(id)).toMatchObject({ grantsRestored: [jiraId], needsAccess: [confluenceId], access: null });
+    expect(calls.filter(([name]) => name === 'addHttpGrant')).toEqual([['addHttpGrant', id, { id: jiraId, host: 'jiradg.atlassian.net', username: 'person@example.com', secret: ENV_KEY }]]);
+    expect(JSON.stringify(calls)).not.toContain(KEY);
+    // One token per host: granting the same site again changes its value, not its number.
+    await journey.grantAccess(id, { ...jira, secret: { kind: 'typed', value: KEY } });
+    expect(records.read(id).record.grants.filter((grant) => grant.kind === 'http')).toHaveLength(2);
+  });
+
+  it('refuses a protected host on a gatekeeper from before it, and one whose name a server already uses', async () => {
+    const old = await ready();
+    old.gatekeeper.addHttpGrant = async () => {
+      throw new SpaceError('gatekeeper_refused', 'The network filter refused to add the protected host: {"error":"no such control endpoint"}', { status: 404 });
+    };
+    const jira = { kind: 'http', host: 'jiradg.atlassian.net', username: 'person@example.com', secret: { kind: 'typed', value: KEY } };
+    await expect(old.journey.grantAccess(old.id, jira)).rejects.toMatchObject({ code: 'space_gatekeeper_too_old' });
+
+    // The id is the hash of the name, so a server of the shared environment could already hold it.
+    const collided = await ready();
+    const clash = `http-${crypto.createHash('sha256').update('confluence.example.com').digest('hex').slice(0, 16)}`;
+    await collided.journey.grantAccess(collided.id, { kind: 'mcp', id: clash, upstream: 'https://mcp.example.com/mcp', header: 'x-api-key', secret: { kind: 'typed', value: KEY } });
+    await expect(collided.journey.grantAccess(collided.id, { ...jira, host: 'confluence.example.com' })).rejects.toMatchObject({ code: 'grant_id_taken' });
+    expect(collided.records.read(collided.id).record.grants.map((grant) => grant.kind)).toEqual(['mcp']);
   });
 
   it('replaces the grant of the same provider, and opens a domain with no key and no header', async () => {

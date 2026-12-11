@@ -94,6 +94,9 @@ let networkMode = 'allowlist';
 let writePolicy = 'ask';
 let allowedDomains = new Set();
 const grants = new Map();
+// Basic credentials added to one exact host by the corridor. They are deliberately kept apart
+// from the window grants: a window URL must never be able to reach one.
+const httpGrants = new Map();
 // The methods the user approved, per destination: `{ methods, paths }`, the methods for every path
 // of the host and the methods for one exact path. Absent means GET, HEAD and OPTIONS only.
 let writeAccess = new Map();
@@ -911,6 +914,7 @@ function forwardRequest(request, response, target, path, buffered) {
     headers[lower] = value;
   }
   headers.host = request.headers.host || target.host;
+  applyProtectedAuthorization(headers, target);
   if (buffered?.body) headers['content-length'] = String(buffered.body.length);
   // A GraphQL document read as a query is ordinary traffic, as a GET is: its failures are not a
   // restriction the user has to look at, so `quiet` keeps them out of the journal.
@@ -1667,6 +1671,50 @@ function grantHeadersOf(value) {
   return { headers };
 }
 
+/**
+ * Adds the Basic value for an exact host and port, replacing whatever the space sent under
+ * `authorization`. The value never reaches the space, and a grant for another host changes
+ * nothing here.
+ */
+function applyProtectedAuthorization(headers, target) {
+  if (Number(target.port) !== 443) return false;
+  const protectedHost = Array.from(httpGrants.values()).find((entry) => entry.host === normalizeName(target.host));
+  if (!protectedHost) return false;
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === 'authorization') delete headers[name];
+  }
+  headers.authorization = protectedHost.authorization;
+  return true;
+}
+
+/**
+ * A Basic credential for one exact host, injected by the corridor. It is not a window grant:
+ * that map serves model and MCP URLs to the space, while this value must have no request route
+ * of its own. The username is checked like Node's Basic encoding requires, one colon at most.
+ */
+function addHttpGrant(body) {
+  const id = asText(body.id);
+  if (!GRANT_ID_PATTERN.test(id)) return 'a grant id is 1 to 64 letters, digits, dots, dashes or underscores';
+  const host = normalizeName(asText(body.host));
+  if (!isDomainName(host) || parseIPv4(host) || parseIPv6(host)) return 'the protected host is an exact domain name';
+  const username = asText(body.username);
+  if (username.length === 0 || username.length > 256 || /[\x00-\x1f\x7f:]/.test(username)) return 'a Basic username is 1 to 256 characters without a colon or line break';
+  const secret = asText(body.secret);
+  if (secret.length === 0 || secret.length > MAX_SECRET_LENGTH) return 'a protected host needs a secret';
+  // One credential per host, whatever id it came with, so the match on a request is never ambiguous.
+  for (const [known, entry] of httpGrants) {
+    if (entry.host === host && known !== id) httpGrants.delete(known);
+  }
+  httpGrants.set(id, { host, authorization: `Basic ${Buffer.from(`${username}:${secret}`, 'utf8').toString('base64')}` });
+  return null;
+}
+
+/**
+ * A grant with a secret names the header that carries it; a grant without one, an opened domain,
+ * names no header and the window adds nothing. A body with a header and no secret, or a secret
+ * and no header, is refused: either the grant hides a credential or it does not. Either kind may
+ * carry `headers`, the provider's own, set on every request beside the credential.
+ */
 function addGrant(body) {
   const id = asText(body.id);
   if (!GRANT_ID_PATTERN.test(id)) return 'a grant id is 1 to 64 letters, digits, dots, dashes or underscores';
@@ -1693,7 +1741,7 @@ async function serveControl(request, response) {
   request.on('error', () => {});
   const path = String(request.url || '').split('?')[0];
   if (request.method === 'GET' && path === '/health') {
-    answerJson(response, 200, { ready: true, mode: networkMode, domains: allowedDomains.size, grants: grants.size });
+    answerJson(response, 200, { ready: true, mode: networkMode, domains: allowedDomains.size, grants: grants.size, httpGrants: httpGrants.size });
     return;
   }
   if (request.method === 'GET' && path === '/policy') {
@@ -1703,6 +1751,7 @@ async function serveControl(request, response) {
       mode: networkMode,
       domains: Array.from(allowedDomains),
       grants: Array.from(grants.keys()),
+      httpGrants: Array.from(httpGrants.keys()),
       writes: writeEntriesFrom(writeAccess),
       denials: writeEntriesFrom(deniedWrites),
       // This program reads a path in a write rule. One from before would read such a rule as one
@@ -1745,7 +1794,7 @@ async function serveControl(request, response) {
     answerJson(response, 200, { records: journal.slice(), dropped: journalDropped, since: STARTED_AT });
     return;
   }
-  if (request.method !== 'POST' || (path !== '/network' && path !== '/grants' && path !== '/writes' && path !== '/denials' && path !== '/approvals' && path !== '/turn-end')) {
+  if (request.method !== 'POST' || (path !== '/network' && path !== '/grants' && path !== '/http-grants' && path !== '/writes' && path !== '/denials' && path !== '/approvals' && path !== '/turn-end')) {
     answerJson(response, 404, { error: 'no such control endpoint' });
     return;
   }
@@ -1778,7 +1827,8 @@ async function serveControl(request, response) {
   const problem = path === '/network' ? setNetwork(body)
     : path === '/writes' ? setWrites(body)
       : path === '/denials' ? setDenials(body)
-        : addGrant(body);
+        : path === '/http-grants' ? addHttpGrant(body)
+          : addGrant(body);
   if (problem) answerJson(response, 400, { error: problem });
   else answerJson(response, 200, { ok: true });
 }
@@ -1884,5 +1934,5 @@ function describeFailure(error) {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { APPROVAL_TIMEOUT_MS, MAX_PENDING_APPROVALS, SAFE_METHODS, TUNNEL_IDLE_MS, WRITABLE_METHODS, addGrant, approvalsSince, chooseAddress, classifyGraphqlBody, classifyJsonRpcBody, createCertificateAuthority, isJsonRpcRequest, decideApproval, guardTunnelIdle, holdForApproval, isBlockedAddress, isDomainName, issueCertificate, parseIPv4, parseIPv6, refuseTarget, setNetwork, setWrites, splitTarget, walksOutOfGrant, writeForwardedBody };
+  module.exports = { APPROVAL_TIMEOUT_MS, MAX_PENDING_APPROVALS, SAFE_METHODS, TUNNEL_IDLE_MS, WRITABLE_METHODS, addGrant, addHttpGrant, applyProtectedAuthorization, approvalsSince, chooseAddress, classifyGraphqlBody, classifyJsonRpcBody, createCertificateAuthority, isJsonRpcRequest, decideApproval, guardTunnelIdle, holdForApproval, isBlockedAddress, isDomainName, issueCertificate, parseIPv4, parseIPv6, refuseTarget, setNetwork, setWrites, splitTarget, walksOutOfGrant, writeForwardedBody };
 }

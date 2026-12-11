@@ -252,6 +252,18 @@ const grantSchema = z.discriminatedUnion('kind', [
     ]),
     url: z.string(),
   }),
+  // Basic authentication the network filter adds for one exact host. The secret is never in this shape.
+  z.object({
+    kind: z.literal('http'),
+    id: z.string(),
+    host: z.string(),
+    username: z.string(),
+    source: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('typed') }),
+      z.object({ kind: z.literal('env'), name: z.string() }),
+    ]),
+    url: z.string(),
+  }),
 ]);
 
 export type SpaceGrant = z.infer<typeof grantSchema>;
@@ -270,6 +282,18 @@ export const mcpGrantRequestOf = (server: { name: string; url: string }, ids: { 
   upstream: server.url,
   header: ids.header.trim().toLowerCase(),
   secret: ids.source === 'env' ? { kind: 'env' as const, name: ids.envName.trim() } : { kind: 'typed' as const, value: ids.value.trim() },
+});
+
+/** The protected hosts of a space, by host name. */
+export const httpGrantOf = (grants: readonly SpaceGrant[]): Map<string, Extract<SpaceGrant, { kind: 'http' }>> =>
+  new Map(grants.filter((grant): grant is Extract<SpaceGrant, { kind: 'http' }> => grant.kind === 'http').map((grant) => [grant.host, grant]));
+
+/** Basic authentication for one exact host, from the dialog's fields. */
+export const httpGrantRequestOf = (host: string, username: string, secret: { source: 'typed' | 'env'; value: string; envName: string }): Extract<GrantRequest, { kind: 'http' }> => ({
+  kind: 'http',
+  host: host.trim().toLowerCase(),
+  username: username.trim(),
+  secret: secret.source === 'env' ? { kind: 'env', name: secret.envName.trim() } : { kind: 'typed', value: secret.value },
 });
 
 /** The steps of a creation, in order, as `openchamber:space-progress` announces them. */
@@ -402,7 +426,7 @@ export type CreateSpaceRequest = {
   /** A shared folder or Git repository of passive agent assets and optional shared memory. */
   environment?: SpaceEnvironmentSourceRequest | null;
   /** The model access chosen in the dialog; the host gives it before the space is ready. */
-  grants: Extract<GrantRequest, { kind: 'model' | 'login' | 'custom' | 'mcp' }>[];
+  grants: Extract<GrantRequest, { kind: 'model' | 'login' | 'custom' | 'mcp' | 'http' }>[];
 };
 
 export type GrantRequest =
@@ -412,7 +436,9 @@ export type GrantRequest =
   | { kind: 'domain'; upstream: string }
   // An MCP server of the space's shared environment: the url the source declared, the header its
   // key goes in, and where the key comes from. A remote server is then reached through the window.
-  | { kind: 'mcp'; id: string; upstream: string; header: string; secret: { kind: 'typed'; value: string } | { kind: 'env'; name: string } };
+  | { kind: 'mcp'; id: string; upstream: string; header: string; secret: { kind: 'typed'; value: string } | { kind: 'env'; name: string } }
+  // Basic authentication added by the network filter for one exact host.
+  | { kind: 'http'; host: string; username: string; secret: { kind: 'typed'; value: string } | { kind: 'env'; name: string } };
 
 const hostLoginSchema = z.object({
   provider: z.string(),

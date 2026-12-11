@@ -1257,6 +1257,25 @@ describe('gatekeeper program', () => {
     });
   });
 
+  describe('protected host grants', () => {
+    it('keeps a Basic grant out of the window and lists it separately in the policy', async () => {
+      expect((await control('POST', '/http-grants', { id: 'jira', host: 'jira.example.com', username: 'team@example.com', secret: SECRET })).status).toBe(200);
+      const policy = JSON.parse((await control('GET', '/policy')).body);
+      expect(policy.httpGrants).toEqual(['jira']);
+      expect(policy.grants).not.toContain('jira');
+      expect((await throughWindow('/model/jira/rest/api/3/myself')).status).toBe(403);
+      expect((await control('GET', '/http-grants')).status).toBe(404);
+      for (const body of [
+        { id: 'jira', host: '127.0.0.1', username: 'u', secret: SECRET },
+        { id: 'jira', host: 'not a host', username: 'u', secret: SECRET },
+        { id: 'jira', host: 'jira.example.com', username: 'a:b', secret: SECRET },
+        { id: 'jira', host: 'jira.example.com', username: 'u', secret: '' },
+      ]) {
+        expect((await control('POST', '/http-grants', body)).status, JSON.stringify(body)).toBe(400);
+      }
+    });
+  });
+
   describe('window', () => {
     beforeAll(async () => {
       seen = [];
@@ -1737,6 +1756,57 @@ describe('the rules of the gatekeeper program', () => {
       expect(armed.milliseconds).toBe(300_000);
       armed.callback();
       expect(destroyed).toBe(true);
+    });
+  });
+
+  describe('protected HTTP credentials', () => {
+    const { addHttpGrant, applyProtectedAuthorization } = createRequire(import.meta.url)(PROGRAM);
+    const grant = (id, host, username = 'team@example.com', secret = SECRET) => addHttpGrant({ id, host, username, secret });
+
+    it('replaces the space Authorization only on the exact HTTPS host', () => {
+      expect(grant('jira-test', 'jira.example.com')).toBe(null);
+      const headers = { authorization: 'Basic space-forged', 'x-keep': 'yes' };
+      expect(applyProtectedAuthorization(headers, { host: 'jira.example.com', port: 443 })).toBe(true);
+      expect(headers.authorization).toBe(`Basic ${Buffer.from(`team@example.com:${SECRET}`).toString('base64')}`);
+      expect(headers['x-keep']).toBe('yes');
+
+      for (const target of [
+        { host: 'confluence.example.com', port: 443 },
+        { host: 'jira.example.com', port: 80 },
+        { host: 'jira.example.com.evil.test', port: 443 },
+      ]) {
+        const untouched = { authorization: 'Basic space-forged' };
+        expect(applyProtectedAuthorization(untouched, target), JSON.stringify(target)).toBe(false);
+        expect(untouched.authorization).toBe('Basic space-forged');
+      }
+    });
+
+    it('keeps one credential per host, whatever id it came with', () => {
+      expect(grant('first-id', 'registry.example.com', 'one@example.com', 'first')).toBe(null);
+      expect(grant('second-id', 'REGISTRY.example.com.', 'two@example.com', 'second')).toBe(null);
+      const headers = {};
+      expect(applyProtectedAuthorization(headers, { host: 'registry.example.com', port: 443 })).toBe(true);
+      expect(headers.authorization).toBe(`Basic ${Buffer.from('two@example.com:second').toString('base64')}`);
+    });
+
+    it('does not add the host to the network list', () => {
+      const { refuseTarget, setNetwork } = createRequire(import.meta.url)(PROGRAM);
+      expect(setNetwork({ mode: 'allowlist', domains: ['allowed.example.com'] })).toBe(null);
+      expect(grant('jira-unlisted', 'jira.example.com')).toBe(null);
+      expect(refuseTarget('jira.example.com', 443)).toBe('deny:not-on-allowlist');
+      expect(refuseTarget('allowed.example.com', 443)).toBe(null);
+    });
+
+    it('refuses malformed grants', () => {
+      for (const body of [
+        { id: '', host: 'jira.example.com', username: 'u', secret: SECRET },
+        { id: 'ok', host: '203.0.113.7', username: 'u', secret: SECRET },
+        { id: 'ok', host: 'jira.example.com', username: 'a:b', secret: SECRET },
+        { id: 'ok', host: 'jira.example.com', username: '', secret: SECRET },
+        { id: 'ok', host: 'jira.example.com', username: 'u', secret: '' },
+      ]) {
+        expect(addHttpGrant(body), JSON.stringify(body)).not.toBe(null);
+      }
     });
   });
 
