@@ -74,6 +74,18 @@ export const grantRequestSchema = z.discriminatedUnion('kind', [
       secretSourceSchema.options[0],
     ]),
   }).strict(),
+  // Basic authentication for one exact host, added by the corridor. The space never receives the
+  // token, and the value of a typed one lives only in this request and the gatekeeper.
+  z.object({
+    kind: z.literal('http'),
+    host: domainSchema,
+    // oxlint-disable-next-line no-control-regex -- a Basic username holds no control character or colon
+    username: z.string().min(1).max(256).regex(/^[^\u0000-\u001f\u007f:]+$/),
+    secret: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('typed'), value: z.string().min(1).max(MAX_SECRET_LENGTH) }).strict(),
+      secretSourceSchema.options[0],
+    ]),
+  }).strict(),
 ]);
 const MAX_CREATION_GRANTS = 16;
 export type GrantRequest = z.infer<typeof grantRequestSchema>;
@@ -82,6 +94,7 @@ export const creationGrantsSchema = z.array(z.discriminatedUnion('kind', [
   grantRequestSchema.options[2],
   grantRequestSchema.options[3],
   grantRequestSchema.options[4],
+  grantRequestSchema.options[5],
 ])).max(MAX_CREATION_GRANTS);
 
 export const openDomainRequestSchema = z.object({

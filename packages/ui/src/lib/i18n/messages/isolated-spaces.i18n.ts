@@ -1,4 +1,5 @@
 import { spaceEnvironmentI18n } from './space-environment.i18n';
+import { spaceHttpAuthI18n } from './space-http-auth.i18n';
 
 /** Isolated spaces: the create dialog, the group status line, the draft picker entry and the switch. Merged into each locale's main dictionary. */
 const isolatedSpacesBase = {
@@ -6941,21 +6942,21 @@ const isolatedSpacesBase = {
 } as const;
 
 export const isolatedSpacesI18n = {
-  en: { ...isolatedSpacesBase.en, ...spaceEnvironmentI18n.en },
-  de: { ...isolatedSpacesBase.de, ...spaceEnvironmentI18n.de },
-  fr: { ...isolatedSpacesBase.fr, ...spaceEnvironmentI18n.fr },
-  nl: { ...isolatedSpacesBase.nl, ...spaceEnvironmentI18n.nl },
-  es: { ...isolatedSpacesBase.es, ...spaceEnvironmentI18n.es },
-  ja: { ...isolatedSpacesBase.ja, ...spaceEnvironmentI18n.ja },
-  'pt-BR': { ...isolatedSpacesBase['pt-BR'], ...spaceEnvironmentI18n['pt-BR'] },
-  uk: { ...isolatedSpacesBase.uk, ...spaceEnvironmentI18n.uk },
-  ko: { ...isolatedSpacesBase.ko, ...spaceEnvironmentI18n.ko },
-  pl: { ...isolatedSpacesBase.pl, ...spaceEnvironmentI18n.pl },
-  'zh-CN': { ...isolatedSpacesBase['zh-CN'], ...spaceEnvironmentI18n['zh-CN'] },
-  'zh-TW': { ...isolatedSpacesBase['zh-TW'], ...spaceEnvironmentI18n['zh-TW'] },
-  tr: { ...isolatedSpacesBase.tr, ...spaceEnvironmentI18n.tr },
-  ar: { ...isolatedSpacesBase.ar, ...spaceEnvironmentI18n.ar },
-  he: { ...isolatedSpacesBase.he, ...spaceEnvironmentI18n.he },
-  it: { ...isolatedSpacesBase.it, ...spaceEnvironmentI18n.it },
-  gl: { ...isolatedSpacesBase.gl, ...spaceEnvironmentI18n.gl },
+  en: { ...isolatedSpacesBase.en, ...spaceEnvironmentI18n.en, ...spaceHttpAuthI18n.en },
+  de: { ...isolatedSpacesBase.de, ...spaceEnvironmentI18n.de, ...spaceHttpAuthI18n.de },
+  fr: { ...isolatedSpacesBase.fr, ...spaceEnvironmentI18n.fr, ...spaceHttpAuthI18n.fr },
+  nl: { ...isolatedSpacesBase.nl, ...spaceEnvironmentI18n.nl, ...spaceHttpAuthI18n.nl },
+  es: { ...isolatedSpacesBase.es, ...spaceEnvironmentI18n.es, ...spaceHttpAuthI18n.es },
+  ja: { ...isolatedSpacesBase.ja, ...spaceEnvironmentI18n.ja, ...spaceHttpAuthI18n.ja },
+  'pt-BR': { ...isolatedSpacesBase['pt-BR'], ...spaceEnvironmentI18n['pt-BR'], ...spaceHttpAuthI18n['pt-BR'] },
+  uk: { ...isolatedSpacesBase.uk, ...spaceEnvironmentI18n.uk, ...spaceHttpAuthI18n.uk },
+  ko: { ...isolatedSpacesBase.ko, ...spaceEnvironmentI18n.ko, ...spaceHttpAuthI18n.ko },
+  pl: { ...isolatedSpacesBase.pl, ...spaceEnvironmentI18n.pl, ...spaceHttpAuthI18n.pl },
+  'zh-CN': { ...isolatedSpacesBase['zh-CN'], ...spaceEnvironmentI18n['zh-CN'], ...spaceHttpAuthI18n['zh-CN'] },
+  'zh-TW': { ...isolatedSpacesBase['zh-TW'], ...spaceEnvironmentI18n['zh-TW'], ...spaceHttpAuthI18n['zh-TW'] },
+  tr: { ...isolatedSpacesBase.tr, ...spaceEnvironmentI18n.tr, ...spaceHttpAuthI18n.tr },
+  ar: { ...isolatedSpacesBase.ar, ...spaceEnvironmentI18n.ar, ...spaceHttpAuthI18n.ar },
+  he: { ...isolatedSpacesBase.he, ...spaceEnvironmentI18n.he, ...spaceHttpAuthI18n.he },
+  it: { ...isolatedSpacesBase.it, ...spaceEnvironmentI18n.it, ...spaceHttpAuthI18n.it },
+  gl: { ...isolatedSpacesBase.gl, ...spaceEnvironmentI18n.gl, ...spaceHttpAuthI18n.gl },
 } as const;

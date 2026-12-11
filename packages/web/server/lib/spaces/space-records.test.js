@@ -79,11 +79,17 @@ describe('space records', () => {
     const domain = { kind: 'domain', id: 'open-0a1b2c3d4e5f', upstream: 'https://registry.example.com/npm/' };
     const login = { kind: 'login', id: 'openai', provider: 'openai', method: 'chatgpt-token-sharing' };
     const custom = { kind: 'custom', id: 'ollama-local', provider: 'ollama-local' };
-    const written = records.write(ID, { network: { mode: 'open' }, grants: [model, typed, domain, login, custom] });
-    expect(written.grants).toEqual([model, typed, domain, login, custom]);
-    expect(records.read(ID).record.grants).toEqual([model, typed, domain, login, custom]);
+    const http = { kind: 'http', id: 'http-jira', host: 'jiradg.atlassian.net', username: 'person@example.com', source: { kind: 'env', name: 'ATLASSIAN_API_TOKEN' } };
+    const written = records.write(ID, { network: { mode: 'open' }, grants: [model, typed, domain, login, custom, http] });
+    expect(written.grants).toEqual([model, typed, domain, login, custom, http]);
+    expect(records.read(ID).record.grants).toEqual([model, typed, domain, login, custom, http]);
 
     for (const bad of [
+      { ...http, secret: 'sk-live-1' },
+      { ...http, token: 'sk-live-1' },
+      { ...http, username: 'a:b' },
+      { ...http, host: '192.0.2.1' },
+      { ...http, source: { kind: 'typed', value: 'sk-live-1' } },
       { ...model, secret: 'sk-live-1' },
       { ...login, access: 'eyJ-live' },
       { ...login, upstream: 'https://api.openai.com/v1' },

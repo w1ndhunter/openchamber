@@ -454,8 +454,9 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
           try {
             await giveGrant(entry.id, asked);
           } catch (error) {
-            // An MCP secret names a server instead of a provider: the row says which one failed.
-            failures.push({ provider: 'provider' in asked ? asked.provider : asked.id, ...failureOf(error) });
+            // An MCP server or a protected site names itself instead of a provider: the row says which one failed.
+            const failedName = asked.kind === 'http' ? asked.host : 'provider' in asked ? asked.provider : asked.id;
+            failures.push({ provider: failedName, ...failureOf(error) });
           }
         }
         if (failures.length > 0) creationAccessFailures.set(entry.id, failures);
@@ -510,7 +511,10 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
     return describePending(entry);
   };
 
-  const describeGrant = (grant: Grant) => ({ ...grant, url: spaceWindowUrl(grant.id) });
+  const describeGrant = (grant: Grant) => ({
+    ...grant,
+    url: grant.kind === 'http' ? `https://${grant.host}/` : spaceWindowUrl(grant.id),
+  });
 
   /** Whether a grant has an entry in OpenCode's configuration inside: a provider's key or login, or an MCP server at the window. */
   const configuresProvider = (grant: Grant) => grant.kind === 'model' || grant.kind === 'login' || grant.kind === 'custom' || grant.kind === 'mcp';
@@ -542,17 +546,27 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
 
   const deliverGrant = async (spaceId: string, grant: Grant, login: StoredLogin | null = null, repository: string | null = null) => {
     let secret: string | null = null;
-    let upstream = grant.kind === 'login' || grant.kind === 'custom' ? null : grant.upstream;
+    let upstream = grant.kind === 'login' || grant.kind === 'custom' || grant.kind === 'http' ? null : grant.upstream;
     let header: string | null = grant.kind === 'model' || grant.kind === 'mcp' ? grant.header : null;
     let headers: CustomDefinition['headers'] | undefined;
     // A typed secret is in the gatekeeper's memory and nowhere else, so only one that names a host
     // variable can be said again: the same rule as a model key.
-    if (grant.kind === 'model' || grant.kind === 'mcp') {
+    if (grant.kind === 'model' || grant.kind === 'mcp' || grant.kind === 'http') {
       if (grant.source.kind === 'typed') return false;
       const modelSecret = await modelGrants.secretOf(grant.source);
       if (!isSecretString(modelSecret) || modelSecret === '') return false;
       secret = modelSecret;
       headers = grant.kind === 'model' ? ((await modelGrants.catalogHeadersFor(grant, repository)) ?? undefined) : undefined;
+    }
+    if (grant.kind === 'http') {
+      if (secret === null) return false;
+      try {
+        await gatekeeper.addHttpGrant(spaceId, { id: grant.id, host: grant.host, username: grant.username, secret });
+        return true;
+      } catch (error) {
+        logger.warn?.(`[spaces] the protected host ${grant.host} of space ${spaceId} could not be said again: ${errorSummary(error)}`);
+        return false;
+      }
     }
     if (grant.kind === 'login') {
       const window = login ? loginWindowOf(grant.provider, login) : null;
@@ -703,7 +717,7 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
       await sayRules('deniedWrites', policy.denials);
       const grants = (record?.grants ?? []).filter((grant) => grant.kind !== 'model' || grant.source.kind !== 'typed');
       if (grants.length === 0) continue;
-      const held = new Set(policy.grants);
+      const held = new Set([...policy.grants, ...(policy.httpGrants ?? [])]);
       const lost = grants.filter((grant) => !held.has(grant.id));
       if (lost.length === 0) continue;
       try {
@@ -719,7 +733,8 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
   const readAccess = async (space: ListedSpace, grants: Grant[]) => {
     if (space.state !== 'running' || grants.length === 0 || busy.has(space.id)) return { access: null, needsAccess: [] };
     try {
-      const held = new Set((await gatekeeper.readPolicy(space.id)).grants);
+      const policy = await gatekeeper.readPolicy(space.id);
+      const held = new Set([...policy.grants, ...(policy.httpGrants ?? [])]);
       const needsAccess = grants.filter((grant) => !held.has(grant.id)).map((grant) => grant.id);
       return { access: needsAccess.length === 0 ? 'granted' : 'needs_access', needsAccess };
     } catch (error) {
@@ -1135,6 +1150,27 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
       }
       window = { upstream: asked.upstream, header: asked.header, secret };
       grant = { kind: 'mcp', id: asked.id, upstream: asked.upstream, header: asked.header, source };
+    } else if (asked.kind === 'http') {
+      const source = asked.secret.kind === 'typed' ? { kind: 'typed' as const } : { kind: 'env' as const, name: asked.secret.name };
+      const secret = asked.secret.kind === 'typed' ? asked.secret.value : readHostSecret(asked.secret.name);
+      if (!isSecretString(secret) || secret === '') {
+        throw new SpaceError('secret_source_missing', `The environment variable ${asked.secret.kind === 'env' ? asked.secret.name : 'named for this site'} is not set for OpenChamber, so there is no key to give.`);
+      }
+      const host = asked.host.trim().toLowerCase();
+      const id = `http-${crypto.createHash('sha256').update(host).digest('hex').slice(0, 16)}`;
+      grant = { kind: 'http', id, host, username: asked.username, source };
+      window = null;
+      try {
+        await gatekeeper.addHttpGrant(spaceId, { id, host, username: asked.username, secret });
+      } catch (error) {
+        const details = error instanceof SpaceError ? error.details : null;
+        const status = details && typeof details === 'object' ? (details as { status?: unknown }).status : undefined;
+        // A gatekeeper started before protected sites answers 404: only a restart writes the new program.
+        if (status === 404) {
+          throw new SpaceError('space_gatekeeper_too_old', 'This space\'s network filter is from before protected sites. Restart the space, then add the site.');
+        }
+        throw new SpaceError('gatekeeper_refused', `The network filter refused the protected host: ${errorSummary(error)}`);
+      }
     } else {
       grant = { kind: 'domain', id: `open-${crypto.randomBytes(6).toString('hex')}`, upstream: asked.upstream };
       window = { upstream: grant.upstream, header: null, secret: null };
@@ -1145,8 +1181,13 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
     if (grant.kind === 'mcp' && replaced !== undefined && replaced.kind !== 'mcp') {
       throw new SpaceError('grant_id_taken', `A grant of this space already uses the name ${grant.id}. Rename that server in the source, or remove the provider grant it collides with.`);
     }
+    // A protected host's id is a hash of its name, so it can collide with a server of the shared
+    // environment: refuse rather than drop a grant whose window would go on serving it.
+    if (grant.kind === 'http' && replaced !== undefined && replaced.kind !== 'http') {
+      throw new SpaceError('grant_id_taken', `A grant of this space already uses the name ${grant.id}. Remove that grant, or ask the source to rename its server.`);
+    }
     if (grant.kind !== 'login' && replaced?.kind === 'login') await spaceOpenCode.removeLogin(spaceId, grantProvider(grant));
-    if (window !== null) await gatekeeper.addGrant(spaceId, { id: grant.id, ...window });
+    if (window !== null && grant.kind !== 'http') await gatekeeper.addGrant(spaceId, { id: grant.id, ...window });
     const grants = [...current.record.grants.filter((entry) => entry.id !== grant.id), grant];
     if (records.update(spaceId, { grants }).status !== 'ok') {
       throw new SpaceError('space_record_unreadable', 'The grant reached the network filter and could not be remembered, so it is gone at the next start. Remove the space and create it again.');
@@ -1173,7 +1214,7 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
   const grantUnlocked = <Request>(spaceId: string, request: Request) => exclusive(spaceId, async () => {
     requireNotPending(spaceId);
     const parsed = grantRequestSchema.safeParse(request ?? {});
-    if (!parsed.success) throw new SpaceError('invalid_grant_request', 'A grant is a model key for a provider, typed or named by a host environment variable, the host\'s own login for a provider, or an opened domain.');
+    if (!parsed.success) throw new SpaceError('invalid_grant_request', 'A grant is a model key for a provider, typed or named by a host environment variable, the host\'s own login for a provider, a protected web service, or an opened domain.');
     const space = await requireListed(spaceId);
     if (space.state !== 'running') throw new SpaceError('space_not_running', 'A grant goes to the gatekeeper of a running space. Start the space, then grant.');
     const grant = await giveGrant(spaceId, parsed.data);

@@ -25,12 +25,14 @@ import { useI18n, type I18nKey } from '@/lib/i18n';
 import { getCurrentIntlLocale } from '@/lib/i18n/intl';
 import { blockedAttemptsOf, isDomainName, isWriteMethod, providerAccessOf, type BlockReason } from '@/lib/spaces/space-access';
 import { SPACE_LOGIN_ONLY_PROVIDERS } from '@/lib/spaces/model-access';
-import { changeSpaceNetwork, grantSpaceAccess, providerGrantOf, type SpaceEntry, type SpaceWriteMethod, type SpaceWriteScope } from '@/lib/spaces/spaces-api';
+import { changeSpaceNetwork, grantSpaceAccess, httpGrantOf, httpGrantRequestOf, providerGrantOf, type SpaceEntry, type SpaceWriteMethod, type SpaceWriteScope } from '@/lib/spaces/spaces-api';
 import WriteScopeChoice from './WriteScopeChoice';
 import { runSpaceAction, spaceMenuActionsOf } from '@/lib/spaces/space-repair';
 import { refreshSpacesJourney, useSpacesStore } from '@/lib/spaces/spaces-store';
 import { useUIStore } from '@/stores/useUIStore';
 import { ModelKeySource } from './ModelKeySource';
+import { emptySpaceHttpAuthDraft, isSpaceHttpAuthDraftComplete, type SpaceHttpAuthDraft } from './spaceHttpAuth';
+import { SpaceHttpAuthFields } from './SpaceHttpAuthFields';
 import { defaultKeySource, isAccessChoiceComplete, modelGrantOf, usableHostLoginOf, useSpaceHostLogins, useSpaceModelProviders, type HostLoginOffer, type KeySourceChoice, type SpaceModelProviderOption } from './spaceModelKeys';
 import { failureOfError, spaceFailureText } from './spaceFailureText';
 import { SpaceEnvironmentSection } from './SpaceEnvironmentSection';
@@ -157,6 +159,67 @@ const ModelRow: React.FC<ModelRowProps> = ({ entry, provider, initiallyOpen, log
           </div> : null}
         </div>
       ) : null}
+    </div>
+  );
+};
+
+const HttpAuthSection: React.FC<{ entry: SpaceEntry }> = ({ entry }) => {
+  const { t } = useI18n();
+  const [draft, setDraft] = React.useState<SpaceHttpAuthDraft>(emptySpaceHttpAuthDraft);
+  const [giving, setGiving] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const granted = httpGrantOf(entry.grants);
+  const running = entry.state === 'running';
+
+  const give = async () => {
+    setGiving(true);
+    setError(null);
+    try {
+      const grant = await grantSpaceAccess(entry.id, httpGrantRequestOf(draft.host, draft.username, draft));
+      useSpacesStore.getState().noteGrantGiven(entry.id, grant);
+      await refreshSpacesJourney().catch(() => undefined);
+      setDraft(emptySpaceHttpAuthDraft());
+    } catch (failure) {
+      if (!(failure instanceof Error)) throw failure;
+      setError(spaceFailureText(t, failureOfError(failure)));
+    } finally {
+      setGiving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <p className="typography-meta text-muted-foreground">{t('spaces.access.http.intro')}</p>
+      {entry.grants.filter((grant) => grant.kind === 'http').map((grant) => {
+        const needsAgain = entry.needsAccess.includes(grant.id);
+        return (
+          <div key={grant.id} className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="font-mono typography-meta text-foreground break-all">{grant.host}</div>
+              <div className={needsAgain ? 'typography-micro text-status-warning' : 'typography-micro text-muted-foreground'}>
+                {needsAgain
+                  ? t('spaces.access.http.needsAgain')
+                  : grant.source.kind === 'env'
+                    ? t('spaces.access.http.grantedFromEnv', { name: grant.source.name })
+                    : t('spaces.access.http.granted')}
+              </div>
+            </div>
+          </div>
+        );
+      })}
+      <div className="space-y-2 border-t border-border-subtle pt-2">
+        <SpaceHttpAuthFields value={draft} onChange={(change) => { setDraft((current) => ({ ...current, ...change })); setError(null); }} />
+        {error ? <p className="typography-meta text-status-error">{error}</p> : null}
+        <Button
+          size="xs"
+          disabled={!running || giving || !isSpaceHttpAuthDraftComplete(draft)}
+          onClick={() => void give()}
+          className="gap-1.5"
+        >
+          {giving ? <Icon name="loader-4" className="h-3 w-3 animate-spin" /> : null}
+          {granted.has(draft.host.trim().toLowerCase()) ? t('spaces.access.http.replace') : t('spaces.access.http.add')}
+        </Button>
+      </div>
     </div>
   );
 };
@@ -413,6 +476,9 @@ const SpaceAccessBody: React.FC<{ entry: SpaceEntry; focusProviderId: string | n
             ))}
           </div>
         )}
+      </Section>
+      <Section title={t('spaces.access.http.label')}>
+        <HttpAuthSection entry={entry} />
       </Section>
       <Section title={t('spaces.access.network.label')}>
         <NetworkSection entry={entry} domains={domains} />

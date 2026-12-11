@@ -270,6 +270,10 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
     return command(spaceId, '/grants', body, `add the grant '${id}'`);
   };
 
+  /** A Basic credential the corridor adds to every request of one exact host; it is not a window grant. */
+  const addHttpGrant = (spaceId: string, { id, host, username, secret }: { id: string; host: string; username: string; secret: string }) =>
+    command(spaceId, '/http-grants', { id, host, username, secret }, `add the protected host '${host}'`);
+
   const readPolicy = async (spaceId: string) => {
     const answer = await request(spaceId, { path: '/policy' });
     if (answer.status !== 200) throw unreadableAnswer(`answered ${answer.status} for its policy`);
@@ -284,6 +288,7 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
       throw unreadableAnswer('answered with a policy that holds no lists');
     }
     const names = (list: unknown[]) => list.slice(0, MAX_POLICY_ENTRIES).map(text).filter((entry) => entry !== '');
+    const httpGrants = Array.isArray((parsed as { httpGrants?: unknown }).httpGrants) ? names((parsed as { httpGrants: unknown[] }).httpGrants) : [];
     const writeList = (value: unknown): WriteRule[] => (Array.isArray(value)
       ? value.slice(0, MAX_POLICY_ENTRIES).map((entry: unknown) => {
         const record = entry instanceof Object && !Array.isArray(entry) ? entry as { host?: unknown; methods?: unknown; path?: unknown } : {};
@@ -298,6 +303,7 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
       mode: parsed.mode === 'open' ? 'open' : 'allowlist',
       domains: names(parsed.domains),
       grants: names(parsed.grants),
+      httpGrants,
       writes: writeList((parsed as { writes?: unknown }).writes),
       denials: writeList((parsed as { denials?: unknown }).denials),
       pathRules: (parsed as { pathRules?: unknown }).pathRules === true,
@@ -339,5 +345,5 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
     };
   };
 
-  return { writeProgram, waitUntilReady, setNetwork, setWrites, setDenials, waitForApprovals, readWaitingWrite, decideApproval, endTurn, addGrant, readPolicy, readJournal };
+  return { writeProgram, waitUntilReady, setNetwork, setWrites, setDenials, waitForApprovals, readWaitingWrite, decideApproval, endTurn, addGrant, addHttpGrant, readPolicy, readJournal };
 }
