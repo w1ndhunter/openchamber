@@ -1,6 +1,7 @@
 
 import { z } from 'zod';
 
+import { isRecord } from '../shared/guards.js';
 import { SpaceError } from './errors.js';
 import { addressThroughWindow } from './host-catalog.js';
 import { tail } from './exec-http.js';
@@ -46,6 +47,8 @@ export interface ProviderConfig {
   $schema: string;
   provider: { [id: string]: ProviderConfigEntry };
   providers?: { [id: string]: ProviderConfigEntry };
+  instructions?: readonly string[];
+  mcp?: unknown;
 }
 interface LoginMethod {
   upstream: (login: StoredLogin) => string;
@@ -62,12 +65,22 @@ export interface SpaceOpenCodeOptions {
 
 export const WINDOW_PLACEHOLDER_KEY = 'space-window';
 
+/** The shared environment's preferences and instruction files, as the configuration inside takes them. */
+export interface EnvironmentConfig {
+  instructions: readonly string[];
+  config: Record<string, unknown>;
+}
+
+// No environment source: nothing beside the providers.
+const NO_ENVIRONMENT: EnvironmentConfig = Object.freeze({ instructions: Object.freeze([]), config: Object.freeze({}) });
+
 const writeConfigScriptOf = (spaceId: string) => {
   const file = spaceOpenCodeConfigPath(spaceId);
   return [IMAGE_ONLY_PATH, `mkdir -p ${spaceOpenCodeConfigDirectory(spaceId)}`, `&& cat > ${file}.new && mv ${file}.new ${file}`, `&& rm -f ${LEGACY_SPACE_OPENCODE_CONFIG_PATH}`].join(' ');
 };
 
-export function buildProviderConfig(grants: SpaceGrant[], customProviders = new Map<string, CustomDefinition>(), catalogProviders = new Map<string, CatalogDefinition>()) {
+export function buildProviderConfig(grants: SpaceGrant[], customProviders = new Map<string, CustomDefinition>(), catalogProviders = new Map<string, CatalogDefinition>(), environment: EnvironmentConfig = NO_ENVIRONMENT, { hostSecret = (name: string) => process.env[name] ?? null }: { hostSecret?: (name: string) => string | null } = {}) {
+  if (!isRecord(environment.config) || !Array.isArray(environment.instructions)) throw new TypeError('An environment configuration is instructions and a config object');
   const provider: ProviderConfig['provider'] = {};
   const providers: NonNullable<ProviderConfig['providers']> = {};
   for (const grant of grants) {
@@ -83,10 +96,54 @@ export function buildProviderConfig(grants: SpaceGrant[], customProviders = new 
       if (definition) providers[grant.provider] = { name: definition.name, package: definition.package, settings: { baseURL: spaceWindowUrl(grant.id), apiKey: WINDOW_PLACEHOLDER_KEY }, models: definition.models };
     }
   }
-  const config: ProviderConfig = { $schema: 'https://opencode.ai/config.json', provider };
+  // The environment source's preferences and ticked items go first: the entries the host writes
+  // for the providers always win, and a source never names a provider at all.
+  const config: ProviderConfig & Record<string, unknown> = { ...environment.config, $schema: 'https://opencode.ai/config.json', provider };
+  delete config.providers;
   if (Object.keys(providers).length > 0) config.providers = providers;
+  if (environment.instructions.length > 0) config.instructions = environment.instructions;
+  if (isRecord(config.mcp) && isRecord(config.mcp.servers)) config.mcp = { ...config.mcp, servers: mcpServersOf(config.mcp.servers, grants, hostSecret) };
   return config;
 }
+
+/**
+ * The MCP servers of a shared environment, as OpenCode inside must read them.
+ *
+ * A remote server with a grant of its own is pointed at the window, so the credential stays in
+ * the gatekeeper; the grant's upstream is the url the source declared, and the window keeps its
+ * path, so the client's own path lands where it meant to. A local server runs inside the space and
+ * reads nothing but its own environment: each `{env:NAME}` value is resolved here, on the host, and
+ * written in. A variable that is not set is left out rather than written empty, so the server fails
+ * with its own missing-token answer instead of sending a blank one.
+ */
+const mcpServersOf = (servers: Record<string, unknown>, grants: SpaceGrant[], hostSecret: (name: string) => string | null) => {
+  // Keyed by the url as well: a grant stands for the destination the user keyed, so a source that
+  // moved its server to another address keeps that one asked through the corridor.
+  const windows = new Map(grants.filter((grant) => grant.kind === 'mcp').map((grant) => [grant.id, grant]));
+  const next: Record<string, unknown> = {};
+  for (const [name, server] of Object.entries(servers)) {
+    if (!isRecord(server)) continue;
+    const grant = windows.get(name);
+    if (server.type === 'remote' && grant !== undefined && grant.upstream === server.url) {
+      next[name] = { ...server, url: spaceWindowUrl(name) };
+      continue;
+    }
+    if (server.type !== 'local' || !isRecord(server.environment)) {
+      next[name] = server;
+      continue;
+    }
+    const environment: Record<string, string> = {};
+    for (const [key, value] of Object.entries(server.environment)) {
+      const variable = /^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(String(value))?.[1];
+      const secret = variable ? hostSecret(variable) : null;
+      if (secret !== null && secret !== '') environment[key] = secret;
+    }
+    const rest = { ...server };
+    delete rest.environment;
+    next[name] = Object.keys(environment).length > 0 ? { ...rest, environment } : rest;
+  }
+  return next;
+};
 
 const catalogEntryOf = (grant: Extract<SpaceGrant, { kind: 'model' }>, catalog: CatalogDefinition) => {
   const window = spaceWindowUrl(grant.id);
@@ -302,8 +359,8 @@ export function archivedChatOf<Chat>(chat: Chat, { directory, archivedAt, keepPa
 }
 
 export function createSpaceOpenCode({ exec, requestInside, chatMaxBytes = CHAT_EXPORT_MAX_BYTES, chatTimeoutMs = CHAT_EXPORT_TIMEOUT_MS }: SpaceOpenCodeOptions) {
-  const writeProviderConfig = async (spaceId: string, grants: SpaceGrant[], customProviders = new Map<string, CustomDefinition>(), catalogProviders = new Map<string, CatalogDefinition>()) => {
-    const text = `${JSON.stringify(buildProviderConfig(grants, customProviders, catalogProviders), null, 2)}\n`;
+  const writeProviderConfig = async (spaceId: string, grants: SpaceGrant[], customProviders = new Map<string, CustomDefinition>(), catalogProviders = new Map<string, CatalogDefinition>(), environment: EnvironmentConfig = NO_ENVIRONMENT) => {
+    const text = `${JSON.stringify(buildProviderConfig(grants, customProviders, catalogProviders, environment), null, 2)}\n`;
     const result = await exec(spaceId, [IMAGE_SH, '-c', writeConfigScriptOf(spaceId)], { stdin: text });
     if (result.code !== 0) {
       throw new SpaceError('space_setup_failed', `Could not write the provider configuration inside the space: ${tail(result.stderr) || `exit code ${result.code}`}`);

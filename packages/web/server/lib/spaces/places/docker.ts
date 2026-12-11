@@ -29,7 +29,7 @@ import {
   requireSpaceId,
   spaceResourceName,
 } from '../labels.js';
-import { SPACE_CONNECT_COMMAND, SPACE_IDLE_EXIT_CODE, SPACE_USER, TOOLS_MOUNT_PATH } from '../layout.js';
+import { LABEL_ENVIRONMENT_MOUNT, SPACE_CONNECT_COMMAND, SPACE_IDLE_EXIT_CODE, SPACE_SHARED_MEMORY_MODE_VARIABLE, SPACE_USER, TOOLS_MOUNT_PATH } from '../layout.js';
 import { openCommandStream as openCommandStreamProcess } from '../run-command.js';
 import { START_CONFIG_VARIABLE } from '../space-opencode.js';
 import { createSpaceServerChannel, createSpaceToken } from '../space-server.js';
@@ -340,7 +340,11 @@ export function createDockerPlace({ runCommand, openCommandStream = openCommandS
   const server = createSpaceServerChannel({ exec: execInContainer, wait, now: () => now().getTime() });
   const gatekeeper = createGatekeeperChannel({ exec: execInContainer, wait, now: () => now().getTime() });
 
-  const create = async ({ id, name, project, created, memoryBytes }: SpaceSpec, { onStep = () => {}, startConfig = null }: { onStep?: ((step: string) => void) | undefined; startConfig?: string | null } = {}) => {
+  // `onStep(step)` hears the slow parts as they begin, so the screen says what the wait is for:
+  // `downloading_image` only when the image is absent, `preparing_tools` only when the tools
+  // volume is filled, and `creating` again once those are done. `startConfig` is OpenCode's start
+  // configuration for the space container, or null.
+  const create = async ({ id, name, project, created, memoryBytes }: SpaceSpec, { onStep = () => {}, startConfig = null, sharedMemoryMode = null, environmentMount = null }: { onStep?: ((step: string) => void) | undefined; startConfig?: string | null; sharedMemoryMode?: string | null; environmentMount?: string | null } = {}) => {
     requireMemoryBytes(memoryBytes);
     const labelsOf = (role: string) => labelArgs(buildSpaceLabels({ id, role, owner, project, name, created }));
     const labels = {
@@ -410,6 +414,8 @@ export function createDockerPlace({ runCommand, openCommandStream = openCommandS
         toolsVolume,
         memoryBytes,
         startConfig,
+        sharedMemoryMode,
+        environmentMount,
       }), CHANGE_TIMEOUT_MS);
       await requireVerified(id, await inspectOwnContainer(id, containerName) ?? {});
       await docker(['start', containerName], CHANGE_TIMEOUT_MS);
@@ -556,6 +562,28 @@ export function createDockerPlace({ runCommand, openCommandStream = openCommandS
     await gatekeeper.waitUntilReady(spaceId);
   };
 
+  /**
+   * Whether the gatekeeper started after the space did. The gatekeeper's certificate authority
+   * lives in its process, so a newer gatekeeper means the server inside the space fetched the
+   * previous authority and would fail every TLS connection. Comparing start times covers a start
+   * this call made, one a previous call made and then failed, and a gatekeeper the user restarted.
+   */
+  const gatekeeperStartedAfterSpace = async (spaceId: string, spaceContainer: DockerContainer | null | undefined) => {
+    const gatekeeper = await inspectOwnContainer(spaceId, spaceResourceName(spaceId, ROLE_GATEKEEPER));
+    const gatekeeperStarted = Date.parse(gatekeeper?.State?.StartedAt ?? '');
+    const spaceStarted = Date.parse(spaceContainer?.State?.StartedAt ?? '');
+    return Number.isFinite(gatekeeperStarted) && Number.isFinite(spaceStarted) && gatekeeperStarted > spaceStarted;
+  };
+
+  /**
+   * Moves a stopped space to the current tools volume. The mounts of a container are fixed
+   * at creation, so the container is made again. Everything the space owns lives in its
+   * two volumes, so nothing is lost. The old container waits aside until the new one is healthy.
+   *
+   * The new container is only ever removed by the id that `docker create` printed. A name
+   * says nothing here: if anything gave the old container its name back in the meantime, a
+   * removal by name would delete the space's only container.
+   */
   const recreate = async (spaceId: string, old: DockerContainer, toolsVolume: string) => {
     const name = spaceResourceName(spaceId, ROLE_SPACE);
     const aside = spaceResourceName(spaceId, ROLE_SPACE, ASIDE_SUFFIX);
@@ -563,6 +591,9 @@ export function createDockerPlace({ runCommand, openCommandStream = openCommandS
     await docker(['rename', name, aside], CHANGE_TIMEOUT_MS);
     let createdId = '';
     try {
+      // The old container's memory mode and environment folder, both verified when it was made.
+      const sharedMemoryEntry = (old.Config?.Env ?? []).find((entry) => entry.startsWith(`${SPACE_SHARED_MEMORY_MODE_VARIABLE}=`));
+      const sharedMemoryMode = sharedMemoryEntry == null ? null : sharedMemoryEntry.slice(SPACE_SHARED_MEMORY_MODE_VARIABLE.length + 1);
       createdId = (await docker(buildSpaceCreateArgs({
         spaceId,
         containerName: name,
@@ -574,6 +605,8 @@ export function createDockerPlace({ runCommand, openCommandStream = openCommandS
         memoryBytes: old.HostConfig?.Memory,
         image: SPACE_BASE_IMAGE,
         startConfig: startConfigOf(old),
+        sharedMemoryMode: sharedMemoryMode === 'off' || sharedMemoryMode === 'read' || sharedMemoryMode === 'write' ? sharedMemoryMode : null,
+        environmentMount: old.Config?.Labels?.[LABEL_ENVIRONMENT_MOUNT] ?? null,
       }), CHANGE_TIMEOUT_MS)).trim().split('\n').pop() ?? '';
       await requireVerified(spaceId, await inspectOwnContainer(spaceId, createdId) ?? {});
       await docker(['start', createdId], CHANGE_TIMEOUT_MS);
@@ -610,14 +643,27 @@ export function createDockerPlace({ runCommand, openCommandStream = openCommandS
     let container = await inspectOwnContainer(spaceId, name);
     const waiting = await inspectOwnContainer(spaceId, aside);
     if (container?.State?.Running === true) {
+      // The space runs, so its own files and tools are left alone. Its way out is not the space's
+      // container: a gatekeeper that died, from its own memory limit or anything else, is brought
+      // back here. A gatekeeper newer than the space makes a new certificate authority, and the
+      // server inside fetched the old one when it started, so the space starts again to trust it.
       await startGatekeeper(spaceId);
+      if (await gatekeeperStartedAfterSpace(spaceId, container)) {
+        await docker(['restart', name], CHANGE_TIMEOUT_MS);
+        await server.waitUntilReady(spaceId);
+      }
       return;
     }
     if (waiting) {
       const problem = container ? await removeStoppedContainer(container.Id) : null;
       if (problem) {
-        if ((await inspectOwnContainer(spaceId, name))?.State?.Running === true) {
+        const running = await inspectOwnContainer(spaceId, name);
+        if (running?.State?.Running === true) {
           await startGatekeeper(spaceId);
+          if (await gatekeeperStartedAfterSpace(spaceId, running)) {
+            await docker(['restart', name], CHANGE_TIMEOUT_MS);
+            await server.waitUntilReady(spaceId);
+          }
           return;
         }
         throw new SpaceError('space_recreate_failed', `Could not remove the unfinished container ${name}: ${problem.message}`);
@@ -643,6 +689,13 @@ export function createDockerPlace({ runCommand, openCommandStream = openCommandS
     await server.waitUntilReady(spaceId);
   };
 
+  /**
+   * A running space's files and tools are never touched. A stopped one picks up the current tools
+   * here, and a half-done move is repaired here and nowhere else. A running space whose gatekeeper
+   * had to start is restarted itself, because the new gatekeeper makes a new certificate authority
+   * and the server inside fetched the old one. Calls for one space share one run in this process,
+   * so two starts never move the same container at once.
+   */
   const start = async (spaceId: string) => {
     requireSpaceId(spaceId);
     const pending = starting.get(spaceId);

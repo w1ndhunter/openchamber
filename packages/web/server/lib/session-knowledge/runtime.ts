@@ -131,9 +131,17 @@ export const RENDER_PAGE_GUIDANCE = "The openchamber_render tool draws an HTML p
   + " a choice between visual designs, through an html page with awaitAnswer."
   + " When the rest of the task does not wait on the choice, send answerLater instead of awaitAnswer and keep working: the answer arrives later as a message.";
 
-const buildMemoryBlock = ({ global, project, enabled = false, complete = false }: MemoryIndex) => {
-  if (global.length === 0 && project.length === 0) {
-    if (!enabled) return '';
+/**
+ * Titles only for memory, never bodies: an index carrying full text grows
+ * without bound until it crowds out the conversation it was meant to inform.
+ *
+ * A full project store's titles alone outgrow the entry budget, so the index
+ * is fitted to it whole lines at a time, newest first per scope, and says how
+ * many titles were left out. Cutting the rendered text instead dropped the
+ * newest entries, the ones most likely to matter, mid-title and unannounced.
+ */
+const buildMemoryBlock = ({ global, project, shared = [], enabled = false, complete = false }: MemoryIndex) => {
+  if (global.length === 0 && project.length === 0 && shared.length === 0) {    if (!enabled) return '';
     return complete
       ? `${MEMORY_SAVE_GUIDANCE}\n\nNothing is stored yet.`
       : MEMORY_SAVE_GUIDANCE;
@@ -151,6 +159,7 @@ const buildMemoryBlock = ({ global, project, enabled = false, complete = false }
   const scopes = [
     { heading: '### About the user', lines: memoryTitleLines(global) },
     { heading: '### About this project', lines: memoryTitleLines(project) },
+    { heading: '### Shared with this environment', lines: memoryTitleLines(shared) },
   ].filter((scope) => scope.lines.length > 0);
 
   const OMITTED_NOTE_RESERVE = 120;
@@ -368,7 +377,7 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
     const toolHost = agentRules ? hostHasTools : null;
     const has = (tool: string) => toolHost === true && agentRules !== null && !isActionDenied(agentRules, tool);
 
-    let memory: MemoryIndex = { global: [], project: [], enabled: false, complete: false };
+    let memory: MemoryIndex = { global: [], project: [], shared: [], enabled: false, complete: false };
     const memoryEnabled = has(MEMORY_TOOL) && (isMemoryToolAvailable
       ? await isMemoryToolAvailable().catch(() => false)
       : true);
@@ -379,11 +388,12 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
         memory = {
           global: stored.globalFailed ? [] : visible(stored.global),
           project: stored.projectFailed ? [] : visible(stored.project),
+          shared: stored.sharedFailed ? [] : visible(stored.shared ?? []),
           enabled: true,
-          complete: !stored.globalFailed && !stored.projectFailed,
+          complete: !stored.globalFailed && !stored.projectFailed && !stored.sharedFailed,
         };
       } catch {
-        memory = { global: [], project: [], enabled: true, complete: false };
+        memory = { global: [], project: [], shared: [], enabled: true, complete: false };
       }
     }
 
@@ -410,7 +420,7 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
 
   const collectSummary = async (directory: string, pins: SessionPins = { notes: [], plans: [] }): Promise<KnowledgeSummary> => {
     const projectId = directory ? await resolveProjectId(directory) : '';
-    const empty = { notes: [], plans: [], memory: { global: 0, project: 0 } };
+    const empty = { notes: [], plans: [], memory: { global: 0, project: 0, shared: 0 } };
     if (!projectId) return empty;
 
     let notes: KnowledgeSummary['notes'] = [];
@@ -428,9 +438,8 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
       plans = [];
     }
 
-    let memory = { global: 0, project: 0 };
-    const memoryEnabled = isAgentMemoryEnabled
-      ? await isAgentMemoryEnabled().catch(() => false)
+    let memory = { global: 0, project: 0, shared: 0 };
+    const memoryEnabled = isAgentMemoryEnabled      ? await isAgentMemoryEnabled().catch(() => false)
       : true;
     if (memoryEnabled) {
       try {
@@ -438,9 +447,10 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
         memory = {
           global: stored.globalFailed ? 0 : stored.global.length,
           project: stored.projectFailed ? 0 : stored.project.length,
+          shared: stored.sharedFailed ? 0 : (stored.shared ?? []).length,
         };
       } catch {
-        memory = { global: 0, project: 0 };
+        memory = { global: 0, project: 0, shared: 0 };
       }
     }
 

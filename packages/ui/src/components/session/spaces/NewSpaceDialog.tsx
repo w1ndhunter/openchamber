@@ -17,16 +17,20 @@ import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { SPACE_LOGIN_ONLY_PROVIDERS } from '@/lib/spaces/model-access';
 import { opencodeClient } from '@/lib/opencode/client';
+import { emptyEnvironmentDraft, environmentRequestOf, isEnvironmentDraftComplete, type EnvironmentDraft } from '@/lib/spaces/environment-draft';
 import { registryDomainsOf } from '@/lib/spaces/registry-domains';
 import { isDomainName } from '@/lib/spaces/space-access';
 import { listSpacePlaces, type SpaceFailure, type SpacePlace, type SpaceStart } from '@/lib/spaces/spaces-api';
 import { startSpaceCreation, type SpaceModelAccess } from '@/lib/spaces/space-creation';
 import { composerModelForSpaceAccess } from '@/lib/spaces/space-model-offer';
+import { mcpGrantRequestOf } from '@/lib/spaces/spaces-api';
 import { resolveSpaceSetupPlan } from '@/lib/spaces/space-setup';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { failureOfError, spaceFailureText } from './spaceFailureText';
 import { DockerSetupNotice } from './DockerSetupNotice';
+import { EnvironmentSourcePicker } from './EnvironmentSourcePicker';
+import WriteScopeChoice from './WriteScopeChoice';
 import { ModelKeySource } from './ModelKeySource';
 import { defaultKeySource, isAccessChoiceComplete, modelGrantOf, usableHostLoginOf, useSpaceHostLogins, useSpaceModelProviders, type KeySourceChoice } from './spaceModelKeys';
 
@@ -86,9 +90,14 @@ export const NewSpaceDialog: React.FC<NewSpaceDialogProps> = ({ open, onOpenChan
   const [start, setStart] = React.useState<SpaceStart | null>(null);
   const [showFiles, setShowFiles] = React.useState(false);
   const [mode, setMode] = React.useState<'allowlist' | 'open' | null>(null);
+  // Beside the destinations: whether writes go out on their own. Chosen with the two open-internet
+  // options, and asking by default.
+  const [writesAllowed, setWritesAllowed] = React.useState(false);
+  const [writesScope, setWritesScope] = React.useState<'path' | 'host'>('path');
   const [domains, setDomains] = React.useState<string[]>([]);
   const [domainInput, setDomainInput] = React.useState('');
   const [domainError, setDomainError] = React.useState(false);
+  const [environment, setEnvironment] = React.useState<EnvironmentDraft>(emptyEnvironmentDraft);
   const [access, setAccess] = React.useState<Record<string, AccessChoice>>({});
   const [submitting, setSubmitting] = React.useState(false);
   const [submitError, setSubmitError] = React.useState<string | null>(null);
@@ -104,9 +113,12 @@ export const NewSpaceDialog: React.FC<NewSpaceDialogProps> = ({ open, onOpenChan
     setStart(null);
     setShowFiles(false);
     setMode(null);
+    setWritesAllowed(false);
+    setWritesScope('path');
     setDomains([]);
     setDomainInput('');
     setDomainError(false);
+    setEnvironment(emptyEnvironmentDraft());
     setSubmitError(null);
     setAccess({});
   }, [open]);
@@ -153,7 +165,8 @@ export const NewSpaceDialog: React.FC<NewSpaceDialogProps> = ({ open, onOpenChan
   const effectiveMode = mode === 'allowlist' && !canRestrict ? 'open' : mode ?? (canRestrict ? 'allowlist' : 'open');
   const chosenAccess = providers.filter((provider) => access[provider.id]?.selected);
   const accessIncomplete = chosenAccess.some((provider) => !isAccessChoiceComplete(provider, access[provider.id]));
-  const canCreate = place?.available === true && name.trim() !== '' && changes.kind !== 'loading' && !accessIncomplete && !submitting;
+  const environmentComplete = isEnvironmentDraftComplete(environment);
+  const canCreate = place?.available === true && name.trim() !== '' && changes.kind !== 'loading' && !accessIncomplete && environmentComplete && !submitting;
 
   const addDomain = () => {
     const candidates = domainInput.split(/[\s,]+/).map((value) => value.trim().toLowerCase()).filter(Boolean);
@@ -174,16 +187,32 @@ export const NewSpaceDialog: React.FC<NewSpaceDialogProps> = ({ open, onOpenChan
     setSubmitting(true);
     setSubmitError(null);
     const grants: SpaceModelAccess[] = chosenAccess.map((provider) => modelGrantOf(provider, access[provider.id]));
+    // A key the dialog holds for an MCP server of the source is a grant like a model key: it goes
+    // to the gatekeeper, and the server is pointed at the window when the environment is applied.
+    for (const server of environment.mcpServers ?? []) {
+      const key = environment.mcpKeys[server.name];
+      if (!key || server.type !== 'remote' || key.header.trim() === '') continue;
+      if (key.source === 'env' ? key.envName.trim() === '' : key.value.trim() === '') continue;
+      grants.push(mcpGrantRequestOf({ name: server.name, url: server.url ?? '' }, key));
+    }
     try {
       const setup = await resolveSpaceSetupPlan(project.path);
       await startSpaceCreation({
         projectId: project.id,
         setup,
-        request: { projectDirectory: project.path, placeId: place.id, name: name.trim(), start: effectiveStart, network: { mode: effectiveMode, domains: effectiveMode === 'allowlist' ? domains : [] } },
+        request: {
+          projectDirectory: project.path,
+          placeId: place.id,
+          name: name.trim(),
+          start: effectiveStart,
+          network: { mode: effectiveMode, domains: effectiveMode === 'allowlist' ? domains : [], writes: effectiveMode === 'open' && writesAllowed ? 'allow' : 'ask', writesScope },
+          environment: environmentRequestOf(environment),
+        },
         access: grants,
         refusalMessage: t('spaces.create.queueRefused'),
       });
-      const model = composerModelForSpaceAccess(grants.map((grant) => grant.provider));
+      // The first message goes on a model the space was given, not on one it would refuse.
+      const model = composerModelForSpaceAccess(grants.flatMap((grant) => (grant.kind === 'mcp' ? [] : [grant.provider])));
       if (model) {
         useConfigStore.getState().setProvider(model.providerId);
         useConfigStore.getState().setModel(model.modelId);
@@ -298,7 +327,7 @@ export const NewSpaceDialog: React.FC<NewSpaceDialogProps> = ({ open, onOpenChan
         <SettingsRadioOption
           ariaLabel={t('spaces.create.network.allowlist')}
           selected={effectiveMode === 'allowlist'}
-          onSelect={() => setMode('allowlist')}
+          onSelect={() => { setMode('allowlist'); setWritesAllowed(false); }}
           disabled={!canRestrict}
           label={t('spaces.create.network.allowlist')}
           description={canRestrict ? undefined : t('spaces.create.network.cannotRestrict')}
@@ -329,13 +358,22 @@ export const NewSpaceDialog: React.FC<NewSpaceDialogProps> = ({ open, onOpenChan
           {domainError ? <p className="typography-meta text-status-error">{t('spaces.create.network.domainInvalid')}</p> : null}
         </div>
         <SettingsRadioOption
+          ariaLabel={t('spaces.create.network.openAsk')}
+          selected={effectiveMode === 'open' && !writesAllowed}
+          onSelect={() => { setMode('open'); setWritesAllowed(false); }}
+          label={t('spaces.create.network.openAsk')}
+          description={<span className={cn(effectiveMode === 'open' && !writesAllowed && 'text-status-warning')}>{t('spaces.create.network.openAskWarning')}</span>}
+        />
+        <SettingsRadioOption
           ariaLabel={t('spaces.create.network.open')}
-          selected={effectiveMode === 'open'}
-          onSelect={() => setMode('open')}
+          selected={effectiveMode === 'open' && writesAllowed}
+          onSelect={() => { setMode('open'); setWritesAllowed(true); }}
           label={t('spaces.create.network.open')}
-          description={<span className={cn(effectiveMode === 'open' && 'text-status-warning')}>{t('spaces.create.network.openWarning')}</span>}
+          // What it risks is said in the warning colour once it is the choice.
+          description={<span className={cn(effectiveMode === 'open' && writesAllowed && 'text-status-warning')}>{t('spaces.create.network.openWarning')}</span>}
         />
       </SettingsRadioGroup>
+      {effectiveMode === 'allowlist' || !writesAllowed ? <WriteScopeChoice value={writesScope} onChange={setWritesScope} /> : null}
     </div>
   );
 
@@ -373,8 +411,11 @@ export const NewSpaceDialog: React.FC<NewSpaceDialogProps> = ({ open, onOpenChan
       {block(t('spaces.create.start.label'), codeBlock, t('spaces.create.start.ignoredNeverTravel'))}
     </>
   );
+  const environmentBlock = <EnvironmentSourcePicker value={environment} onChange={setEnvironment} mountAvailable={place?.machine == null} />;
+
   const rightBlocks = (
     <>
+      {block(t('spaces.create.environment.label'), environmentBlock, t('spaces.create.environment.info'))}
       {block(t('spaces.create.network.label'), networkBlock, t('spaces.create.network.info'))}
       {block(t('spaces.create.access.label'), modelsBlock, providers.length > 0 ? t('spaces.create.access.info') : undefined)}
     </>

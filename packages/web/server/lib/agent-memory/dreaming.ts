@@ -50,7 +50,7 @@ interface DreamPass extends DreamCandidate {
 }
 
 interface DreamPassTarget {
-  key: MemoryScope;
+  key: 'project' | 'global';
   target: MemoryTarget;
 }
 

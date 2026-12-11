@@ -42,6 +42,7 @@ import { isDirectoryOffline } from "@/lib/locations/liveness"
 import { followUpstreamStream } from "./upstream-stream-follow"
 import { traitsOf } from "@/lib/locations/traits"
 import { isDirectoryOfKnownSpace, knownSpaceIds, refreshSpacesJourney, spaceIdsGone, spacesRuntimeGeneration, useSpacesStore } from "@/lib/spaces/spaces-store"
+import { useSpaceApprovalsStore } from "@/lib/spaces/space-approvals"
 import { toast } from "@/components/ui"
 import { applyGlobalSessionStatusSnapshot, getDirectoryOwnedSessionIds, useGlobalSessionStatusStore } from "./global-session-status"
 import { settledPageKeys, useGlobalBlockingRequestsStore } from "./global-blocking-requests"
@@ -479,6 +480,8 @@ export function SyncProvider(props: {
       previous = next
       if (gone.length === 0) return
       const goneIds = new Set(gone)
+      // A write waiting there went with the space's gatekeeper; its prompt must not stay.
+      for (const spaceId of goneIds) useSpaceApprovalsStore.getState().forgetSpace(spaceId)
       for (const directory of Array.from(childStores.children.keys())) {
         const spaceId = spaceIdOfLocation(directory)
         if (spaceId !== null && goneIds.has(spaceId)) childStores.forgetDirectory(directory)
@@ -490,6 +493,16 @@ export function SyncProvider(props: {
     })
   }, [childStores])
 
+  // A wait the gatekeeper refused at its limit is announced no end for, and nothing else would
+  // ever take its prompt or its row badge away. One timer for all spaces, whether a chat is open
+  // or not; the dock no longer keeps its own.
+  useEffect(() => {
+    const interval = setInterval(() => useSpaceApprovalsStore.getState().pruneExpired(), 1_000)
+    return () => clearInterval(interval)
+  }, [])
+
+  // Bootstrap global state — set bootingRoot/bootedAt to suppress
+  // redundant refresh events during startup
   useEffect(() => {
     const generation = ++globalBootstrapGeneration
     bootingRoot = true
@@ -590,7 +603,14 @@ export function SyncProvider(props: {
       onSpaceSetup: () => {
         void refreshSpacesJourney().catch(() => undefined)
       },
+      onSpaceApproval: (request) => {
+        if (runtimeKey !== getRuntimeKey()) return
+        // A write is held until the user answers; the prompt is the only place it can be seen.
+        useSpaceApprovalsStore.getState().note(request)
+      },
       onReconnect: ({ replayReset, replayed }) => {
+        // The first connection and every one after a gap: spaces being made or whose making failed
+        // are known only to the journey list, and a step announced during the gap was missed.
         if (useUIStore.getState().isolatedSpacesEnabled && !isVSCodeRuntime()) {
           void refreshSpacesJourney().catch(() => undefined)
         }

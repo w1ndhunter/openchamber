@@ -48,7 +48,9 @@ const offerOf = (space: { spaceId: string; directory: string }, entry: SpaceEntr
   if (entry.state !== 'running' && entry.state !== 'exited') return unknown(null);
   const give = entry.damage === 'gatekeeper_gone' ? null : entry.state === 'running' ? 'now' : 'after_start';
   if (entry.access === 'unknown' || entry.network === null) return unknown(give);
-  const grants = entry.grants.flatMap((grant) => (grant.kind === 'domain' ? [] : [grant]));
+  // Only grants with a provider say anything about the model a chat may use; an MCP server or a
+  // protected host has none.
+  const grants = entry.grants.filter((grant) => grant.kind === 'model' || grant.kind === 'login' || grant.kind === 'custom');
   if (entry.state === 'running' && grants.length === 0 && entry.accessFailures.length === 0 && chosen && chosen.size > 0) return { spaceId, held: [...chosen], needsAgain: [], give };
   const lost = (grant: (typeof grants)[number]) => entry.needsAccess.includes(grant.id)
     || (entry.state === 'exited' && grant.kind === 'model' && grant.source.kind === 'typed');

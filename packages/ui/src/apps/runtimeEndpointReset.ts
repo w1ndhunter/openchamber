@@ -1,5 +1,6 @@
 import { useSpacesStore } from '@/lib/spaces/spaces-store';
 import { useNodesStore } from '@/lib/locations/nodes-store';
+import { useSpaceApprovalsStore } from '@/lib/spaces/space-approvals';
 import { useSpaceArchivesStore } from '@/lib/spaces/space-archives';
 import { resetSpaceModelAccess } from '@/lib/spaces/space-model-offer';
 import { resetSpaceCreationRequests } from '@/lib/spaces/space-creation-requests';
@@ -86,6 +87,7 @@ export const resetAppForRuntimeEndpointChange = (detail: RuntimeEndpointChangedD
   useGlobalSessionsStore.getState().resetForRuntimeSwitch();
   useSpacesStore.getState().resetForRuntimeSwitch();
   useNodesStore.getState().resetForRuntimeSwitch(detail.runtimeKey);
+  useSpaceApprovalsStore.getState().resetForRuntimeSwitch();
   useSpaceArchivesStore.getState().resetForRuntimeSwitch();
   resetSpaceModelAccess();
   resetSpaceCreationRequests();

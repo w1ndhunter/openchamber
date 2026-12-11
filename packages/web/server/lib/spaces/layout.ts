@@ -1,4 +1,6 @@
 
+import { z } from 'zod';
+
 import { SpaceError } from './errors.js';
 import { requireSpaceId } from './labels.js';
 
@@ -62,6 +64,12 @@ export const GATEKEEPER_CONTROL_PORT = 9099;
 
 const GATEKEEPER_CORRIDOR_URL = `http://${GATEKEEPER_ALIAS}:${GATEKEEPER_CORRIDOR_PORT}`;
 export const spaceWindowUrl = (grantId: string) => `http://${GATEKEEPER_ALIAS}:${GATEKEEPER_WINDOW_PORT}/model/${grantId}`;
+// The corridor reads the method of every request, which means it ends the space's TLS. The space
+// trusts the certificate the gatekeeper signs with, and fetches it from the window before its own
+// server starts. The file lives in the tmpfs: every start writes it again, and a start with no
+// way out fails closed, because nothing else in the image trusts that authority.
+const SPACE_CA_PATH = '/tmp/openchamber-ca.pem';
+const GATEKEEPER_CA_URL = `http://${GATEKEEPER_ALIAS}:${GATEKEEPER_WINDOW_PORT}/ca`;
 
 export const GATEKEEPER_PROGRAM_DIRECTORY = '/tmp/openchamber-gatekeeper';
 export const GATEKEEPER_PROGRAM_PATH = `${GATEKEEPER_PROGRAM_DIRECTORY}/gatekeeper.cjs`;
@@ -70,6 +78,27 @@ export const GATEKEEPER_BIND_PATH = `${GATEKEEPER_PROGRAM_DIRECTORY}/bind`;
 export const spaceOpenCodeConfigDirectory = (spaceId: string) => `${spaceWorkPath(spaceId)}/.opencode`;
 export const spaceOpenCodeConfigPath = (spaceId: string) => `${spaceOpenCodeConfigDirectory(spaceId)}/opencode.json`;
 export const LEGACY_SPACE_OPENCODE_CONFIG_PATH = `${SPACE_HOME}/.config/opencode/opencode.json`;
+
+// A shared environment source and its optional memory. The host materialises approved files
+// under the work volume; the two variables only tell the server inside where its memory lives.
+// They are set at creation and never hold a credential.
+export const spaceSharedMemoryRoot = (spaceId: string) => `${spaceWorkPath(spaceId)}/.shared/memory`;
+export const SPACE_SHARED_MEMORY_DIRECTORY_VARIABLE = 'OPENCHAMBER_SPACE_SHARED_MEMORY_DIR';
+export const SPACE_SHARED_MEMORY_MODE_VARIABLE = 'OPENCHAMBER_SPACE_SHARED_MEMORY_MODE';
+
+// A folder on the Docker host the user chose as a read-only environment source. It is mounted at a
+// fixed place outside the volumes; the label on the container names the host path the checker
+// expects there, and nothing else may be bound into a space.
+export const ENVIRONMENT_MOUNT_PATH = '/openchamber-environment';
+export const LABEL_ENVIRONMENT_MOUNT = 'openchamber.space.environment-mount';
+/** A path `--mount` can carry whole: absolute, normalized, no comma, quote, equals sign, backslash or control character. */
+const environmentMountPathSchema = z.string()
+  .min(2)
+  .max(4096)
+  .startsWith('/')
+  // oxlint-disable-next-line no-control-regex -- a mount path never holds a control character
+  .refine((value) => !/[,"'=\\\x00-\x1f\x7f]/.test(value) && !value.split('/').slice(1).some((part) => part === '' || part === '.' || part === '..'));
+export const isEnvironmentMountPath = (value: string) => environmentMountPathSchema.safeParse(value).success;
 
 const IMAGE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
@@ -102,9 +131,27 @@ export const SPACE_ENVIRONMENT = Object.freeze({
   OPENCHAMBER_SPACE_PERMISSION_DEFAULT_FILE: SPACE_PERMISSION_DEFAULT_PATH,
   OPENCHAMBER_SPACE_TASK_TITLE_FILE: SPACE_AGENT_TASK_TITLE_PATH,
   OPENCHAMBER_SPACE_USER_TASK_TITLE_FILE: SPACE_USER_TASK_TITLE_PATH,
+  // The corridor ends TLS, so every program in the space that speaks TLS must trust the
+  // gatekeeper's own authority. Each variable is the spelling its program reads. A program that
+  // reads none of them does not get out, which is the safe direction.
+  NODE_EXTRA_CA_CERTS: SPACE_CA_PATH,
+  SSL_CERT_FILE: SPACE_CA_PATH,
+  CURL_CA_BUNDLE: SPACE_CA_PATH,
+  GIT_SSL_CAINFO: SPACE_CA_PATH,
+  REQUESTS_CA_BUNDLE: SPACE_CA_PATH,
+  PIP_CERT: SPACE_CA_PATH,
+  npm_config_cafile: SPACE_CA_PATH,
+  // Deno's own spelling. It is here because a plain `deno run` reads none of the others.
+  DENO_CERT: SPACE_CA_PATH,
+  // Where the command below fetches that certificate, from the gatekeeper's window.
+  OPENCHAMBER_SPACE_CA_URL: GATEKEEPER_CA_URL,
 });
 
+// The certificate the corridor signs with is fetched first: the gatekeeper runs before the space,
+// and both `NODE_EXTRA_CA_CERTS` and the programs that read the other spellings read it at start.
+// A failed fetch leaves the space with no way out, which is the safe direction.
 const SERVER_SCRIPT = [
+  `i=0; while [ "$i" -lt 5 ] && [ ! -s ${SPACE_CA_PATH} ]; do ${IMAGE_CURL} --fail --silent --show-error --max-time 5 --noproxy '*' -o ${SPACE_CA_PATH} "${GATEKEEPER_CA_URL}" && break; i=$((i+1)); ${IMAGE_SLEEP} 0.2; done;`,
   `while [ ! -s ${SPACE_TOKEN_PATH} ]; do ${IMAGE_SLEEP} 0.2; done;`,
   `OPENCHAMBER_UI_PASSWORD="$(${IMAGE_CAT} ${SPACE_TOKEN_PATH})";`,
   'export OPENCHAMBER_UI_PASSWORD;',
@@ -131,6 +178,14 @@ export const GATEKEEPER_ENVIRONMENT = Object.freeze({ HOME: '/tmp' });
 
 const GATEKEEPER_WINDOW_DEADLINE_MS = 300_000;
 
+// No byte in either direction for this long and a tunnel or a request is over. A length like the
+// window's deadline, so a test can watch it pass.
+const GATEKEEPER_TUNNEL_IDLE_MS = 300_000;
+
+// How long a write the user has not approved waits for the answer in the app before the gatekeeper
+// refuses it. Longer than a tool call usually lives would be a wedged agent, not a decision.
+const GATEKEEPER_APPROVAL_TIMEOUT_MS = 60_000;
+
 const GATEKEEPER_CORRIDOR_CONNECTIONS = 128;
 const GATEKEEPER_WINDOW_CONNECTIONS = 64;
 const GATEKEEPER_CONTROL_CONNECTIONS = 8;
@@ -146,6 +201,8 @@ const GATEKEEPER_SCRIPT = [
   String(GATEKEEPER_CORRIDOR_CONNECTIONS),
   String(GATEKEEPER_WINDOW_CONNECTIONS),
   String(GATEKEEPER_CONTROL_CONNECTIONS),
+  String(GATEKEEPER_TUNNEL_IDLE_MS),
+  String(GATEKEEPER_APPROVAL_TIMEOUT_MS),
 ].join(' ');
 
 export const GATEKEEPER_COMMAND = Object.freeze([IMAGE_SH, '-c', GATEKEEPER_SCRIPT]);

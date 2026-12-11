@@ -13,7 +13,7 @@ import { type RelayTunnelWebSocket } from "@/lib/relay/tunnel-client"
 import { openRuntimeWebSocket } from "@/lib/relay/runtime-socket"
 import { isVSCodeRuntime } from "@/lib/desktop"
 import { isServerOffline } from "@/lib/server-offline"
-import { openchamberSpaceProgressSchema, openchamberSpaceSetupSchema, openchamberSpaceTaskTitleSchema, type SpaceProgress, type SpaceTaskTitle } from "@/lib/spaces/spaces-api"
+import { openchamberSpaceApprovalSchema, openchamberSpaceProgressSchema, openchamberSpaceSetupSchema, openchamberSpaceTaskTitleSchema, type SpaceApprovalRequest, type SpaceProgress, type SpaceTaskTitle } from "@/lib/spaces/spaces-api"
 import { workflowRunSchema } from "@/lib/workflows/model"
 import { syncDebug } from "./debug"
 import { readUpstreamStream, type UpstreamStream } from "./upstream-stream"
@@ -52,6 +52,11 @@ export type EventPipelineInput = {
   onSpaceProgress?: (details: SpaceProgress) => void
   onSpaceTaskTitle?: (spaceId: string, taskTitle: SpaceTaskTitle | null) => void
   onSpaceSetup?: (spaceId: string) => void
+  /**
+   * Called when a write inside an isolated space is waiting for the user: the gatekeeper holds it
+   * and answers it when the user decides, so the prompt has to appear on its own.
+   */
+  onSpaceApproval?: (request: SpaceApprovalRequest) => void
   onStreamActivity?: () => void
   transport?: "auto" | "ws" | "sse"
   heartbeatTimeoutMs?: number
@@ -217,6 +222,7 @@ type ClassifiedStreamPayload =
   | { kind: "space-progress"; properties: SpaceProgress }
   | { kind: "space-task-title"; properties: z.infer<typeof openchamberSpaceTaskTitleSchema>["properties"] }
   | { kind: "space-setup"; spaceId: string }
+  | { kind: "space-approval"; properties: SpaceApprovalRequest }
   | { kind: "events"; events: Array<{ directory: string; event: SyncEvent }> }
 
 const NO_EVENTS: ClassifiedStreamPayload = { kind: "events", events: [] }
@@ -244,6 +250,10 @@ export function classifyStreamPayload(payload: unknown, frameDirectory: string |
     case "openchamber:space-setup": {
       const parsed = openchamberSpaceSetupSchema.safeParse(payload)
       return parsed.success ? { kind: "space-setup", spaceId: parsed.data.properties.spaceId } : NO_EVENTS
+    }
+    case "openchamber:space-approval": {
+      const parsed = openchamberSpaceApprovalSchema.safeParse(payload)
+      return parsed.success ? { kind: "space-approval", properties: parsed.data.properties } : NO_EVENTS
     }
   }
   const bridged = translateOpenchamberEvent(type, payload)
@@ -292,6 +302,7 @@ export function createEventPipeline(input: EventPipelineInput): EventPipeline {
     onSpaceProgress,
     onSpaceTaskTitle,
     onSpaceSetup,
+    onSpaceApproval,
     onStreamActivity,
     routeDirectory,
     transport = "auto",
@@ -523,6 +534,10 @@ export function createEventPipeline(input: EventPipelineInput): EventPipeline {
     }
     if (classified.kind === "space-setup") {
       onSpaceSetup?.(classified.spaceId)
+      return
+    }
+    if (classified.kind === "space-approval") {
+      onSpaceApproval?.(classified.properties)
       return
     }
     for (const { directory, event } of classified.events) {

@@ -15,6 +15,7 @@ import ScrollToBottomButton from '../components/ScrollToBottomButton';
 import { StatusRowContainer } from '../StatusRowContainer';
 import { ChatInput } from '../ChatInput';
 import { PermissionDock } from '../PermissionDock';
+import { SpaceApprovalDock } from '../SpaceApprovalDock';
 import { FormDock } from '../FormDock';
 import { MessageSelectionBar } from '../messageSelection/MessageSelectionBar';
 import { useChatColumnActions } from '../chatColumnSession';
@@ -95,6 +96,10 @@ const ReadOnlyComposer: React.FC<{
         <>
             <PermissionDock
                 sessionId={sessionId}
+                directory={directory}
+                hidden={false}
+            />
+            <SpaceApprovalDock
                 directory={directory}
                 hidden={false}
             />

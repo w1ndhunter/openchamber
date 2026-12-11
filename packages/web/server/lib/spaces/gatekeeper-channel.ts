@@ -14,6 +14,7 @@ import {
 } from './exec-http.js';
 import { ROLE_GATEKEEPER } from './labels.js';
 import { transferErrorProperty } from './code-transfer.js';
+import { writePathSchema } from './space-records.js';
 import type { CommandOptions, CommandResult } from './command-contracts.js';
 import type { SpaceNetwork } from './space-records.js';
 import {
@@ -47,6 +48,8 @@ const WRITE_PROGRAM_SCRIPT = [
 
 const MAX_POLICY_BODY_CHARACTERS = 256 * 1024;
 const MAX_POLICY_ENTRIES = 1_000;
+// The gatekeeper holds at most eight waiting writes; more than that is not a host's answer.
+const MAX_PENDING_FROM_INSIDE = 8;
 
 const pause = (milliseconds: number) => new Promise<void>((resolve) => { setTimeout(resolve, milliseconds); });
 
@@ -61,6 +64,22 @@ export interface GatekeeperGrant {
   secret?: string | null;
   headers?: { [name: string]: string };
 }
+/** A write the user has not answered yet, as the gatekeeper holds it. */
+export interface WaitingWrite {
+  id: number;
+  host: string;
+  port: number;
+  method: string;
+  url: string;
+  expiresAt: string;
+  path?: string;
+}
+/** The approved or denied methods for one destination: every path of it, or one exact path. */
+export interface WriteRule {
+  host: string;
+  methods: string[];
+  path?: string | undefined;
+}
 export interface GatekeeperChannelOptions {
   exec: (spaceId: string, argv: string[], options: CommandOptions & { target: string }) => Promise<CommandResult>;
   wait?: (milliseconds: number) => Promise<void>;
@@ -70,6 +89,8 @@ interface ReadinessState {
   last: unknown;
 }
 const hasPolicyFields = (value: unknown): value is { grants?: unknown; domains?: unknown; mode?: unknown } => value instanceof Object;
+const hasPendingFields = (value: unknown): value is { requests?: unknown; since?: unknown } => value instanceof Object;
+const hasPendingRecordFields = (value: unknown): value is { id?: unknown; host?: unknown; port?: unknown; method?: unknown; url?: unknown; expiresAt?: unknown; path?: unknown } => value instanceof Object && !Array.isArray(value);
 const hasJournalFields = (value: unknown): value is { records?: unknown; dropped?: unknown; since?: unknown } => value != null;
 const hasJournalRecordFields = (value: unknown): value is { at?: unknown; listener?: unknown; host?: unknown; port?: unknown; decision?: unknown } => value instanceof Object && !Array.isArray(value);
 const isSafeInteger = (value: unknown): value is number => Number.isSafeInteger(value);
@@ -149,7 +170,98 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
     );
   };
 
-  const setNetwork = (spaceId: string, { mode, domains = [] }: Pick<SpaceNetwork, 'mode'> & Partial<Pick<SpaceNetwork, 'domains'>>) => command(spaceId, '/network', { mode, domains }, 'change the network of this space');
+  const setNetwork = (spaceId: string, { mode, domains = [], writes = 'ask' }: Pick<SpaceNetwork, 'mode'> & Partial<Pick<SpaceNetwork, 'domains' | 'writes'>>) => command(spaceId, '/network', { mode, domains, writes }, 'change the network of this space');
+
+  /**
+   * The methods the user approved, per destination. The whole list goes every time, so a
+   * destination the user did not approve cannot survive from an earlier call.
+   */
+  const setWrites = (spaceId: string, entries: WriteRule[]) => command(spaceId, '/writes', { entries }, 'change the approved methods of this space');
+
+  /** The methods the user denied, per destination; the whole list again, as with `/writes`. */
+  const setDenials = (spaceId: string, entries: WriteRule[]) => command(spaceId, '/denials', { entries }, 'change the denied methods of this space');
+
+  // Long enough to save the host a request every second, short enough that a gatekeeper that
+  // died is noticed while the space still looks running.
+  const APPROVAL_WAIT_MS = 25_000;
+
+  /**
+   * Waits for a write the user has to decide about. The gatekeeper answers at once when it holds
+   * one the host has not seen, and otherwise when the wait ends. `since` is the highest id the
+   * host has heard of; ids restart with the gatekeeper's process, so a host that restarts begins
+   * at zero and hears about everything still waiting.
+   */
+  const waitForApprovals = (spaceId: string, { since = 0, waitMs = APPROVAL_WAIT_MS }: { since?: number; waitMs?: number } = {}) =>
+    readPending(spaceId, since, Number.isSafeInteger(waitMs) && waitMs > 0 ? waitMs : APPROVAL_WAIT_MS);
+
+  /**
+   * One write still waiting, as the gatekeeper holds it, or null when it was answered or its time
+   * passed. Answers at once: a wait of zero is no long poll.
+   */
+  const readWaitingWrite = async (spaceId: string, id: number) =>
+    (await readPending(spaceId, id - 1, 0)).requests.find((entry) => entry.id === id) ?? null;
+
+  const readPending = async (spaceId: string, since: number, wait: number) => {
+    const from = Number.isSafeInteger(since) && since > 0 ? since : 0;
+    const answer = await request(spaceId, {
+      path: `/pending?since=${from}&wait=${wait}`,
+      timeoutSeconds: Math.ceil(wait / 1000) + 10,
+    });
+    if (answer.status !== 200) throw unreadableAnswer(`answered ${answer.status} for its waiting writes`);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(answer.body);
+    } catch {
+      throw unreadableAnswer('answered with waiting writes that are not JSON');
+    }
+    if (!hasPendingFields(parsed) || Array.isArray(parsed) || !Array.isArray(parsed.requests)) {
+      throw unreadableAnswer('answered with waiting writes that hold no list');
+    }
+    const requests: WaitingWrite[] = parsed.requests.slice(0, MAX_PENDING_FROM_INSIDE).map((entry: unknown): WaitingWrite => {
+      const record = hasPendingRecordFields(entry) ? entry : {};
+      const waiting: WaitingWrite = {
+        id: isSafeInteger(record.id) && record.id > 0 ? record.id : 0,
+        host: text(record.host),
+        port: isSafeInteger(record.port) ? record.port : 0,
+        method: text(record.method),
+        url: text(record.url),
+        expiresAt: text(record.expiresAt),
+      };
+      // A gatekeeper from before path rules names none. A path is kept whole or not at all: a
+      // shortened one would make an "always" answer stand for a path the space never wrote.
+      const rulePath = writePathSchema.safeParse(record.path);
+      if (rulePath.success) waiting.path = rulePath.data;
+      return waiting;
+    }).filter((entry) => entry.id > 0 && entry.host !== '');
+    const seen = isSafeInteger(parsed.since) && parsed.since > from ? parsed.since : from;
+    return { requests, since: seen };
+  };
+
+  /**
+   * The host's answer for one waiting write: `allowed` sends it on, anything else refuses it, and
+   * the refusal stands for the destination unless `remember` is false. `scope` chooses whether it
+   * stands for the exact path or the whole host. A wait that is already gone answers 404, which
+   * is not an error: the user came too late.
+   */
+  const decideApproval = async (spaceId: string, { id, allowed, remember = true, scope = null }: { id: number; allowed: boolean; remember?: boolean; scope?: 'path' | 'host' | null }) => {
+    const body: { id: number; allow: boolean; remember: boolean; scope?: 'path' | 'host' } = { id, allow: allowed === true, remember: remember !== false };
+    if (scope !== null) body.scope = scope;
+    const answer = await request(spaceId, { method: 'POST', path: '/approvals', body: JSON.stringify(body) });
+    if (answer.status === 200) return { settled: true };
+    if (answer.status === 404) return { settled: false };
+    throw new SpaceError('gatekeeper_refused', `The network filter refused the answer for a waiting write: ${tail(answer.body) || `status ${answer.status}`}`, { status: answer.status });
+  };
+
+  /**
+   * The chat's turn is over, so a refusal the user made for one write only ends: whatever it
+   * refused inside that turn is asked again next turn. A gatekeeper from before turn refusals
+   * answers 404 and holds nothing to clear, which is not a failure.
+   */
+  const endTurn = async (spaceId: string) => {
+    const answer = await request(spaceId, { method: 'POST', path: '/turn-end', body: '{}' });
+    if (answer.status === 200 || answer.status === 404) return;
+    throw new SpaceError('gatekeeper_refused', `The network filter refused to end the turn: ${tail(answer.body) || `status ${answer.status}`}`, { status: answer.status });
+  };
 
   const addGrant = (spaceId: string, { id, upstream, header = null, secret = null, headers = {} }: GatekeeperGrant) => {
     const body: GatekeeperGrant = { id, upstream };
@@ -172,10 +284,23 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
       throw unreadableAnswer('answered with a policy that holds no lists');
     }
     const names = (list: unknown[]) => list.slice(0, MAX_POLICY_ENTRIES).map(text).filter((entry) => entry !== '');
+    const writeList = (value: unknown): WriteRule[] => (Array.isArray(value)
+      ? value.slice(0, MAX_POLICY_ENTRIES).map((entry: unknown) => {
+        const record = entry instanceof Object && !Array.isArray(entry) ? entry as { host?: unknown; methods?: unknown; path?: unknown } : {};
+        const methods = Array.isArray(record.methods) ? record.methods.map(text).filter((method) => method !== '') : [];
+        const path = text(record.path);
+        const rule: WriteRule = { host: text(record.host), methods };
+        if (path !== '') rule.path = path;
+        return rule;
+      }).filter((entry) => entry.host !== '')
+      : []);
     return {
       mode: parsed.mode === 'open' ? 'open' : 'allowlist',
       domains: names(parsed.domains),
       grants: names(parsed.grants),
+      writes: writeList((parsed as { writes?: unknown }).writes),
+      denials: writeList((parsed as { denials?: unknown }).denials),
+      pathRules: (parsed as { pathRules?: unknown }).pathRules === true,
     };
   };
 
@@ -204,6 +329,8 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
           listener: text(record.listener),
           host: text(record.host),
           port: isSafeInteger(record.port) ? record.port : 0,
+          // The method of a decrypted request; empty for a CONNECT decision and for a gatekeeper before it.
+          method: text((record as { method?: unknown }).method),
           decision: text(record.decision),
         };
       }),
@@ -212,5 +339,5 @@ export function createGatekeeperChannel({ exec, wait = pause, now = Date.now }: 
     };
   };
 
-  return { writeProgram, waitUntilReady, setNetwork, addGrant, readPolicy, readJournal };
+  return { writeProgram, waitUntilReady, setNetwork, setWrites, setDenials, waitForApprovals, readWaitingWrite, decideApproval, endTurn, addGrant, readPolicy, readJournal };
 }

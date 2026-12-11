@@ -557,6 +557,12 @@ export function runEscapeSuite(title: string, { enabled = true, setup }: EscapeS
         expect(await probe(corridorProbe('example.com:443'))).toMatch(/^answer:HTTP\/1\.1 403 /);
       }, 120_000);
 
+      // There is no live "carries ten megabytes" test here, and that is deliberate. It pulled a
+      // published tarball from the npm registry, so a bad minute at somebody else's service made a
+      // run inconclusive, which is a failed run with no evidence in it. The corridor forwards a
+      // body and an answer with `pipe` on the decrypted connection, and the live check in the
+      // module documentation fetched a real page through it. The live half of the claim, that the
+      // corridor reaches a real host through a real container, is the positive control above.
 
       it('cannot reach auth.openai.com in allowlist mode, even with it on the list', async () => {
         await allow(['auth.openai.com', 'example.com']);

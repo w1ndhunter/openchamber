@@ -2,12 +2,13 @@ import { asNonEmptyString } from '../shared/guards.js';
 import { MEMORY_BODY_MAX_LENGTH, MEMORY_TITLE_MAX_LENGTH } from './runtime.js';
 import { isMemoryType } from './contracts.js';
 import type { AgentMemoryRuntime } from './runtime.js';
-import type { MemoryChangedEvent, MemoryEntry, MemoryScope, MemoryTarget, MemoryWriteInput } from './contracts.js';
+import type { MemoryChangedEvent, MemoryEntry, MemoryScope, MemoryTarget, MemoryWriteInput, SharedMemoryStatus } from './contracts.js';
 import type { ControlInput } from '../openchamber-control/contracts.js';
 
 interface MemoryActionInput extends MemoryWriteInput {
   scope?: unknown;
   memoryId?: unknown;
+  revision?: unknown;
 }
 
 interface MemoryActionDependencies {
@@ -18,12 +19,17 @@ interface MemoryActionDependencies {
   isAgentMemoryEnabled?: () => boolean | Promise<boolean>;
 }
 
-const toSummary = (entry: MemoryEntry, scope: MemoryScope) => ({
-  memoryId: entry.id,
-  title: entry.title,
-  type: entry.type,
-  scope,
-});
+/** Everything the agent is told about an entry it has not opened yet. */
+const toSummary = (entry: MemoryEntry, scope: MemoryScope) => {
+  const summary: { memoryId: string; title: string; type: MemoryEntry['type']; scope: MemoryScope; revision?: number } = {
+    memoryId: entry.id,
+    title: entry.title,
+    type: entry.type,
+    scope,
+  };
+  if (scope === 'shared' && entry.revision) summary.revision = entry.revision;
+  return summary;
+};
 
 export type MemorySummary = ReturnType<typeof toSummary>;
 
@@ -31,6 +37,9 @@ export interface MemoryListResult {
   memories: MemorySummary[];
   globalUnavailable?: true;
   projectUnavailable?: true;
+  sharedUnavailable?: true;
+  sharedReadOnly?: boolean;
+  sharedSync?: SharedMemoryStatus;
 }
 
 export interface MemorySaveResult {
@@ -85,29 +94,42 @@ export const createAgentMemoryActions = (dependencies: MemoryActionDependencies)
     if (scope === 'project') {
       return { scope: 'project', projectId: await resolveProjectId(contextDirectory) };
     }
-    return fail('scope must be global or project', 400);
+    if (scope === 'shared' && agentMemoryRuntime.sharedAvailable) {
+      return { scope: 'shared' };
+    }
+    return fail(agentMemoryRuntime.sharedAvailable ? 'scope must be global, project, shared or both' : 'scope must be global or project', 400);
   };
 
-  const listBothScopes = async (contextDirectory: ControlInput['directory']) => {
+  const listScopes = async (contextDirectory: ControlInput['directory'], { includeShared = true } = {}) => {
     const directory = asNonEmptyString(contextDirectory);
     const projectId = directory ? await resolveProjectIdForDirectory(directory) : null;
     const result = await agentMemoryRuntime.readAll(projectId);
 
-    const listed: MemoryListResult = {
+    // A scope that failed to load is reported, never rendered as empty: an
+    // agent told it has no memories will happily store them all again.
+    const answer: MemoryListResult = {
       memories: [
         ...result.global.map((entry) => toSummary(entry, 'global')),
         ...result.project.map((entry) => toSummary(entry, 'project')),
+        ...(includeShared && result.sharedAvailable ? result.shared.map((entry) => toSummary(entry, 'shared')) : []),
       ],
     };
-    if (result.globalFailed) listed.globalUnavailable = true;
-    if (result.projectFailed) listed.projectUnavailable = true;
-    return listed;
+    if (result.globalFailed) answer.globalUnavailable = true;
+    if (result.projectFailed) answer.projectUnavailable = true;
+    if (includeShared && result.sharedAvailable && result.sharedFailed) answer.sharedUnavailable = true;
+    if (result.sharedAvailable) answer.sharedReadOnly = result.sharedReadOnly;
+    // Pending, offline and conflicted are said, so an agent never takes a local change for a shared one.
+    if (includeShared && result.sharedStatus) answer.sharedSync = result.sharedStatus;
+    return answer;
   };
 
   const list = async (input: MemoryActionInput, contextDirectory: ControlInput['directory']) => {
     const scope = asNonEmptyString(input.scope);
-    if (!scope || scope === 'both') {
-      return listBothScopes(contextDirectory);
+    if (!scope) {
+      return listScopes(contextDirectory);
+    }
+    if (scope === 'both') {
+      return listScopes(contextDirectory, { includeShared: false });
     }
     const target = await resolveTarget(input, contextDirectory);
     const { entries } = await agentMemoryRuntime.read(target);
@@ -126,7 +148,7 @@ export const createAgentMemoryActions = (dependencies: MemoryActionDependencies)
       : entry.title.toLowerCase() === title?.toLowerCase());
 
     const requestedScope = asNonEmptyString(input.scope);
-    if (requestedScope === 'global' || requestedScope === 'project') {
+    if (requestedScope === 'global' || requestedScope === 'project' || requestedScope === 'shared') {
       const target = await resolveTarget(input, contextDirectory);
       const { entries } = await agentMemoryRuntime.read(target);
       const found = entries.find(matches);
@@ -148,7 +170,13 @@ export const createAgentMemoryActions = (dependencies: MemoryActionDependencies)
     if (globalMatch) {
       return { memory: toFullEntry(globalMatch, 'global') };
     }
-    if (result.globalFailed || result.projectFailed) {
+    const sharedMatch = (result.shared ?? []).find(matches);
+    if (sharedMatch) {
+      return { memory: toFullEntry(sharedMatch, 'shared') };
+    }
+    if (result.globalFailed || result.projectFailed || result.sharedFailed) {
+      // Never reported as "no such memory": a store that failed to load may well
+      // hold it, and the agent would go on to store it a second time.
       fail('Stored memory could not be read; try again before assuming it is absent', 503);
     }
     fail('No memory matches that id or title', 404);
@@ -173,7 +201,7 @@ export const createAgentMemoryActions = (dependencies: MemoryActionDependencies)
     const memoryId = asNonEmptyString(input.memoryId);
     let saved: Pick<Awaited<ReturnType<AgentMemoryRuntime['create']>>, 'entry' | 'replaced' | 'related'>;
     if (memoryId) {
-      const rewritten = await agentMemoryRuntime.update(target, memoryId, { title, body, type: input.type });
+      const rewritten = await agentMemoryRuntime.update(target, memoryId, { title, body, type: input.type, expectedRevision: input.revision });
       if (!rewritten) {
         fail('No memory has that id in this scope', 404);
       }
@@ -184,6 +212,7 @@ export const createAgentMemoryActions = (dependencies: MemoryActionDependencies)
         body,
         type: input.type,
         sessionId: asNonEmptyString(input.sessionId),
+        expectedRevision: input.revision,
       });
     }
     announce(target.scope, target.projectId);
@@ -206,7 +235,7 @@ export const createAgentMemoryActions = (dependencies: MemoryActionDependencies)
     const memoryId = asNonEmptyString(input.memoryId);
     if (!memoryId) fail('memoryId is required for memory.delete', 400);
 
-    const result = await agentMemoryRuntime.remove(target, memoryId);
+    const result = await agentMemoryRuntime.remove(target, memoryId, { revision: input.revision });
     if (!result.deleted) {
       fail('No memory has that id in this scope', 404);
     }

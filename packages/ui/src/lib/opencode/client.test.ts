@@ -1662,7 +1662,8 @@ describe("providers of an isolated space", () => {
     const space = "/spaces/a1b2c3d4e5f6/app"
     useSpacesStore.getState().applyJourney([{
       id: "a1b2c3d4e5f6", name: "One", placeId: "docker", machine: null, projectDirectory: "/repo/app", projectFolder: { path: "/repo/app", found: true },
-      directory: space, state: "exited", stoppedIdle: false, step: null, failure: null, network: { mode: "allowlist", domains: [] },
+      directory: space, state: "exited", stoppedIdle: false, step: null, failure: null, network: { mode: "allowlist", domains: [], writes: "ask", writesScope: "path" },
+      writeAccess: [], deniedWrites: [],
       grants: [], access: null, needsAccess: [], accessFailures: [], damage: null, setup: null,
     }], useSpacesStore.getState().progressRevision)
     try {
