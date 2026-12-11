@@ -23,6 +23,8 @@ import { WorkStatusPanel } from './work-status/WorkStatusPanel';
 import { TimelineDialog } from './TimelineDialog';
 import { FormDockModeContext, resolveFormDockMode, resolveFormsInChat } from './formsInChat';
 import { ChatColumnProviders } from './column/ChatColumnProviders';
+import { spaceIdOfLocation } from '@/lib/locations/location';
+import { endSpaceTurn } from '@/lib/spaces/spaces-api';
 import { ChatViewport } from './column/ChatViewport';
 import { ComposerSlot } from './column/ComposerSlot';
 import { ReturnToParentButton } from './column/ReturnToParentButton';
@@ -159,6 +161,22 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
     useConversationSession(conversation, currentSessionId, sessionIsWorking, promptReadOnly);
     useConversationSpeech(conversation, sessionMessages, hasRenderableSessionSnapshot && sessionMessageLoadState.status === 'ready',
         projection !== null, streamingMessageId, effectiveSessionDirectory, published);
+
+    // A space's "Deny once" stands for the rest of that turn, so the agent's retry meets the
+    // refusal instead of a new prompt. When the shown chat stops working its turn is over and the
+    // space asks again. Only a working chat that stopped counts: a chat that was already idle
+    // when it was shown says nothing about the turn that was refused, and clearing there would
+    // hand the retry a new prompt while its own chat still runs. The gatekeeper bounds the rest.
+    const workingBefore = React.useRef<{ sessionId: string | null; working: boolean }>({ sessionId: null, working: false });
+    React.useEffect(() => {
+        const previous = workingBefore.current;
+        workingBefore.current = { sessionId: currentSessionId, working: sessionIsWorking };
+        if (!active || sessionIsWorking) return;
+        if (previous.sessionId !== currentSessionId || !previous.working) return;
+        const spaceId = spaceIdOfLocation(effectiveSessionDirectory);
+        if (spaceId === null) return;
+        void endSpaceTurn(spaceId).catch(() => undefined);
+    }, [active, currentSessionId, effectiveSessionDirectory, sessionIsWorking]);
     useColumnAutoReadAloud({
         conversation,
         pinned: pinned || Boolean(owner && !conversation),

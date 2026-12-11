@@ -83,7 +83,9 @@ describe('subscribeSpaceCatalogs', () => {
 describe('the open catalog of a space that stops or starts', () => {
   const entry = (state: SpaceEntry['state']): SpaceEntry => ({
     id: ID, name: 'Fix login', placeId: 'docker', machine: null, projectDirectory: '/repo/app', projectFolder: { path: '/repo/app', found: true },
-    directory: `/spaces/${ID}/app`, state, stoppedIdle: false, step: null, failure: null, network: { mode: 'allowlist', domains: [] },
+    directory: `/spaces/${ID}/app`, state, stoppedIdle: false, step: null, failure: null, network: { mode: 'allowlist', domains: [], writes: 'ask', writesScope: 'path' },
+  writeAccess: [],
+  deniedWrites: [],
     grants: [], access: null, needsAccess: [], accessFailures: [], damage: null, setup: null,
   });
   const list = (state: SpaceEntry['state']) => useSpacesStore.getState().applyJourney([entry(state)], useSpacesStore.getState().progressRevision);

@@ -127,20 +127,21 @@ export const LEAD_ASKING_GUIDANCE = 'Asking the user: a decision goes on a lead.
 
 const LEAD_UI_BLOCKS_GUIDANCE = UI_BLOCKS_GUIDANCE.replace(UI_BLOCKS_ASKING_GUIDANCE, () => LEAD_ASKING_GUIDANCE);
 
-const memoryRules = ({ global, project, enabled }: MemoryIndex) => [
+const memoryRules = ({ global, project, shared = [], enabled }: MemoryIndex) => [
   enabled ? MEMORY_SAVE_GUIDANCE : '',
-  enabled || global.length || project.length
+  enabled || global.length || project.length || shared.length
     ? 'Memory titles only, newest first. Before acting read every relevant entry via openchamber_memory for conditions and reasons, once per conversation and again after summarization. Verify files, flags and commands.'
     : '',
 ].filter(Boolean).join('\n\n');
 
-const buildMemoryBlock = ({ global, project, enabled = false, complete = false }: MemoryIndex) => {
-  if (global.length === 0 && project.length === 0) {
+const buildMemoryBlock = ({ global, project, shared = [], enabled = false, complete = false }: MemoryIndex) => {
+  if (global.length === 0 && project.length === 0 && shared.length === 0) {
     return enabled && complete ? 'Nothing is stored yet.' : '';
   }
   const scopes = [
     { heading: '### About the user', lines: memoryTitleLines(global) },
     { heading: '### About this project', lines: memoryTitleLines(project) },
+    { heading: '### Shared with this environment', lines: memoryTitleLines(shared) },
   ].filter((scope) => scope.lines.length > 0);
 
   const OMITTED_NOTE_RESERVE = 120;
@@ -347,7 +348,7 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
     const toolHost = agentRules ? hostHasTools : null;
     const has = (tool: string) => toolHost === true && agentRules !== null && !isActionDenied(agentRules, tool);
 
-    let memory: MemoryIndex = { global: [], project: [], enabled: false, complete: false };
+    let memory: MemoryIndex = { global: [], project: [], shared: [], enabled: false, complete: false };
     const memoryEnabled = has(MEMORY_TOOL) && (isMemoryToolAvailable
       ? await isMemoryToolAvailable().catch(() => false)
       : true);
@@ -358,11 +359,12 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
         memory = {
           global: stored.globalFailed ? [] : visible(stored.global),
           project: stored.projectFailed ? [] : visible(stored.project),
+          shared: stored.sharedFailed ? [] : visible(stored.shared ?? []),
           enabled: true,
-          complete: !stored.globalFailed && !stored.projectFailed,
+          complete: !stored.globalFailed && !stored.projectFailed && !stored.sharedFailed,
         };
       } catch {
-        memory = { global: [], project: [], enabled: true, complete: false };
+        memory = { global: [], project: [], shared: [], enabled: true, complete: false };
       }
     }
 
@@ -390,7 +392,7 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
 
   const collectSummary = async (directory: string, pins: SessionPins = { notes: [], plans: [] }): Promise<KnowledgeSummary> => {
     const projectId = directory ? await resolveProjectId(directory) : '';
-    const empty = { notes: [], plans: [], memory: { global: 0, project: 0 } };
+    const empty = { notes: [], plans: [], memory: { global: 0, project: 0, shared: 0 } };
     if (!projectId) return empty;
 
     let notes: KnowledgeSummary['notes'] = [];
@@ -410,9 +412,8 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
       }
     }
 
-    let memory = { global: 0, project: 0 };
-    const memoryEnabled = isAgentMemoryEnabled
-      ? await isAgentMemoryEnabled().catch(() => false)
+    let memory = { global: 0, project: 0, shared: 0 };
+    const memoryEnabled = isAgentMemoryEnabled      ? await isAgentMemoryEnabled().catch(() => false)
       : true;
     if (memoryEnabled) {
       try {
@@ -420,9 +421,10 @@ export const createSessionKnowledgeRuntime = (dependencies: SessionKnowledgeDepe
         memory = {
           global: stored.globalFailed ? 0 : stored.global.length,
           project: stored.projectFailed ? 0 : stored.project.length,
+          shared: stored.sharedFailed ? 0 : (stored.shared ?? []).length,
         };
       } catch {
-        memory = { global: 0, project: 0 };
+        memory = { global: 0, project: 0, shared: 0 };
       }
     }
 

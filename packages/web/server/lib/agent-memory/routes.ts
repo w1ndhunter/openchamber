@@ -11,7 +11,7 @@ interface AgentMemoryRouteDependencies {
 }
 
 type ScopeResolution = { target: MemoryTarget; error?: never }
-  | { target?: never; error: 'projectId is required for project scope' | 'scope must be global or project' };
+  | { target?: never; error: 'projectId is required for project scope' | 'scope must be global or project' | 'scope must be global, project or shared' };
 
 const parseJsonBody = express.json({ limit: '1mb' });
 
@@ -24,10 +24,14 @@ const isValidationError = (error: Error | null) => {
 
 const respondWithError = (res: Response, error: Error | null, fallbackMessage: string) => {
   const message = error ? error.message : fallbackMessage;
-  if (error && 'status' in error && error.status === 409) {
-    return res.status(409).json({ error: message });
+  const status = (error as (Error & { status?: number }) | null)?.status;
+  if (status === 409) {
+    return res.status(409).json({ error: message, code: (error as (Error & { code?: string }) | null)?.code ?? 'memory_conflict' });
   }
-  if (isValidationError(error)) {
+  if (status === 403) {
+    return res.status(403).json({ error: message, code: 'memory_read_only' });
+  }
+  if (isValidationError(error) || status === 400) {
     return res.status(400).json({ error: message });
   }
   return res.status(500).json({ error: message || fallbackMessage });
@@ -43,7 +47,10 @@ const resolveScope = (query: Query): ScopeResolution => {
     }
     return { target: { scope: 'project', projectId: query.projectId } };
   }
-  return { error: 'scope must be global or project' };
+  if (query.scope === 'shared') {
+    return { target: { scope: 'shared' } };
+  }
+  return { error: 'scope must be global, project or shared' };
 };
 
 export const registerAgentMemoryRoutes = (app: Application, dependencies: AgentMemoryRouteDependencies) => {
@@ -127,12 +134,16 @@ export const registerAgentMemoryRoutes = (app: Application, dependencies: AgentM
     if (body.type !== undefined && !isMemoryType(body.type)) {
       return res.status(400).json({ error: 'type must be fact, preference, or reference' });
     }
+    if (body.revision !== undefined && (typeof body.revision !== 'number' || !Number.isSafeInteger(body.revision) || body.revision < 1)) {
+      return res.status(400).json({ error: 'revision must be a positive whole number' });
+    }
 
     try {
       const patch: MemoryWriteInput = {};
       if (body.title !== undefined) patch.title = body.title;
       if (body.body !== undefined) patch.body = body.body;
       if (body.type !== undefined) patch.type = body.type;
+      if (body.revision !== undefined) patch.expectedRevision = body.revision;
       const result = await agentMemoryRuntime.update(target, req.params.memoryId, patch, { origin: 'user' });
       if (!result) {
         return res.status(404).json({ error: 'Memory not found' });
@@ -150,7 +161,8 @@ export const registerAgentMemoryRoutes = (app: Application, dependencies: AgentM
     }
 
     try {
-      const result = await agentMemoryRuntime.remove(target, req.params.memoryId, { origin: 'user' });
+      const revision = req.query.revision !== undefined ? Number(req.query.revision) : undefined;
+      const result = await agentMemoryRuntime.remove(target, req.params.memoryId, { revision, origin: 'user' });
       if (!result.deleted) {
         return res.status(404).json({ error: 'Memory not found' });
       }

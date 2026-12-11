@@ -31,6 +31,7 @@ export interface MemoryTitle {
 export interface MemoryIndex {
   global: MemoryTitle[];
   project: MemoryTitle[];
+  shared?: MemoryTitle[];
   enabled?: boolean;
   complete?: boolean;
 }
@@ -117,8 +118,10 @@ export interface SessionKnowledgeDependencies {
     readAll: (projectId: string | null) => Promise<{
       global: MemoryTitle[];
       project: MemoryTitle[];
+      shared: MemoryTitle[];
       globalFailed: boolean;
       projectFailed: boolean;
+      sharedFailed: boolean;
     }>;
   };
   resolveProjectId: (directory: string) => Promise<string | null>;

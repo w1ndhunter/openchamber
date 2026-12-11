@@ -139,7 +139,8 @@ export const useSpacesStore = create<SpacesState>((set, get) => ({
       ...entry,
       grants: [...entry.grants.filter((known) => known.id !== grant.id), grant],
       needsAccess: entry.needsAccess.filter((id) => id !== grant.id),
-      accessFailures: grant.kind === 'domain' ? entry.accessFailures : entry.accessFailures.filter((failure) => failure.provider !== grant.provider),
+      // The host takes the provider's creation failure off its list with the grant; so does this copy.
+      accessFailures: grant.kind === 'domain' ? entry.accessFailures : entry.accessFailures.filter((failure) => failure.provider !== (grant.kind === 'mcp' ? grant.id : grant.provider)),
     });
     return { journey, progressRevision };
   }),

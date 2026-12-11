@@ -17,7 +17,7 @@ export interface SpacePlace {
   id: string;
   machine?: string | null;
   list: () => Promise<PlaceSpace[]>;
-  create: (spec: SpaceSpec, options: { onStep?: ((step: string) => void) | undefined; startConfig: string | null }) => Promise<void>;
+  create: (spec: SpaceSpec, options: { onStep?: ((step: string) => void) | undefined; startConfig: string | null; sharedMemoryMode?: string | null; environmentMount?: string | null }) => Promise<void>;
   remove: DockerPlace['remove'];
   verify: (spaceId: string) => Promise<{ check: string; message: string }[]>;
   stop: (spaceId: string) => Promise<void>;
@@ -114,7 +114,7 @@ export function createSpaceManager({ registry, locate = async () => null, recall
     return result;
   };
 
-  const createSpace = async ({ placeId, projectDirectory, name, id = createSpaceId(), onStep, startConfig = null }: { placeId: string | undefined; projectDirectory: string; name: string; id?: string; onStep?: (step: string) => void; startConfig?: string | null }) => {
+  const createSpace = async ({ placeId, projectDirectory, name, id = createSpaceId(), onStep, startConfig = null, sharedMemoryMode = null, environmentMount = null }: { placeId: string | undefined; projectDirectory: string; name: string; id?: string; onStep?: (step: string) => void; startConfig?: string | null; sharedMemoryMode?: string | null; environmentMount?: string | null }) => {
     const place = requirePlace(placeId);
     const spec = {
       id: requireSpaceId(id),
@@ -123,7 +123,7 @@ export function createSpaceManager({ registry, locate = async () => null, recall
       created: now().toISOString(),
       memoryBytes: DEFAULT_SPACE_MEMORY_BYTES,
     };
-    await place.create(spec, { onStep, startConfig });
+    await place.create(spec, { onStep, startConfig, sharedMemoryMode, environmentMount });
 
     const discard = async () => {
       try {

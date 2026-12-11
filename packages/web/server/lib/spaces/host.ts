@@ -12,6 +12,7 @@ import { readOpenCodeCatalog } from '../small-model/client.js';
 import { createCodeIn } from './code-in.js';
 import { createCodeOut } from './code-out.js';
 import { createSpaceDispatcher } from './dispatcher.js';
+import { createEnvironmentService } from './environment-service.js';
 import { SpaceError } from './errors.js';
 import { createGatekeeperChannel } from './gatekeeper-channel.js';
 import { createHostGit } from './host-git.js';
@@ -222,6 +223,7 @@ export function createSpacesHost({
   const git = createHostGit({ runCommand, gitPath, environment: hostEnvironment });
   const codeIn = createCodeIn({ git, place: manager });
   const codeOut = createCodeOut({ git, place: manager });
+  const environment = createEnvironmentService({ git, exec: manager.exec });
 
   const listSpaces = async () => (await manager.listAllSpaces()).spaces;
   const unreachableIds = async (): Promise<Set<string>> => new Set((await knownSpaces()).filter((space) => space.state === 'unreachable').map((space) => space.id));
@@ -335,6 +337,7 @@ export function createSpacesHost({
     gatekeeper,
     codeIn,
     codeOut,
+    environment,
     records,
     spaceOpenCode,
     serverInside,
@@ -465,6 +468,8 @@ export function createSpacesHost({
       pushPermissionDefault();
       stopPolicyWatch = watchEnterprisePolicy({ onChange: pushPermissionDefault });
       void journey.restoreLostGrants();
+      // And its writes that waited for the user before this host was here are announced again.
+      void journey.watchApprovalsOfRunningSpaces();
       return follow();
     },
     keepLoginsFresh: () => keeper.tick(),

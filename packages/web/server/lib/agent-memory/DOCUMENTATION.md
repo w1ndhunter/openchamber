@@ -8,23 +8,20 @@ folder belongs to (`project-resolution.ts`), and dreaming (`dreaming.ts`), the
 pass that tidies the store on its own. What a session is told about memory is
 `../session-knowledge`; the panel is `packages/ui/src/components/session/project-context`.
 
-The store has two scopes:
+It also owns the shared domain (`shared-store.js`): memory a space reads and
+writes through an environment source its user attached. What that source is and
+how its operations reach it is `../spaces`, not this module.
 
-- **project** — `<projectsDir>/<stem of the project's identity>/memory.json`,
-  the bounded folder name `projectConfigFileStemOf` gives the identity id
-  (`../project-identity`), shared with `project-context` and the personal
-  setup. Every checkout of one repository reads and locks the same file.
-  `adoptProjectMemory` joins one storage's entries into another's by id, the
-  newer edit winning a clash; a joined list over the scope's limit keeps the
-  newest entries on the next read, and the source file stays in the folder the
-  identity module sets aside.
-- **global** — `<userConfigRoot>/memory.json`, for what belongs to no project.
+What the agent chooses to remember, in three domains:
 
-An entry is a `fact` (something true about the project or the user), a
-`preference` (how the user wants work done) or a `reference` (a pointer to a
-resource that is hard to rediscover). Memory is not the notes surface: notes are
-what the user writes and pins, memory is what the agent writes for itself, and
-keeping them apart keeps an agent mistake out of the user's notes.
+| Domain | Store | Boundary |
+|---|---|---|
+| global | `<OPENCHAMBER_DATA_DIR>/memory.json` | one user, every project |
+| project | `<OPENCHAMBER_DATA_DIR>/projects/<project-id>/memory.json` | one project, every worktree |
+| shared | the folder named by `OPENCHAMBER_SPACE_SHARED_MEMORY_DIR` | only a space whose environment source declares it |
+
+The panel, tool, HTTP routes and session index read the same runtime. No domain is
+derived from a model-supplied path or project id.
 
 ## Invariants
 
@@ -77,6 +74,34 @@ hint.
   the pass ran cannot be told from the pass's own and is undone with it.
 - A pass's session carries `metadata.hidden: true` and is deleted when the pass
   ends, so no client or server-side consumer ever sees it.
+- A missing store is authoritative empty; a malformed store is a failure, never
+  an empty store. A failed domain does not hide a healthy one.
+- `global` and `project` keep the version-1 single-document format and its
+  process-local writer lock.
+- Shared memory is one file per entry plus a tombstone file per deletion. A
+  directory lock serialises writers across processes and containers.
+- Inside a space every shared change is also recorded as an operation with a
+  stable id and the revision it was based on (`operations/`). The host replays
+  them against the source (`integrateOperations`); a replay of an id the entry
+  remembers changes nothing, so a sync after a crash is idempotent. Conflicted
+  operations are kept in `conflicts/`.
+- The shared mode is `off`, `read` or `write`: the container's variable,
+  overridden by a `.mode` file the host writes. `off` reads as unavailable, never
+  as empty. `memory.list` carries `sharedSync`: the mode, the state (`synced`,
+  `pending`, `read_only`, `offline`, `needs_auth`, `conflicted`, `off`) and the
+  counts, so an agent never takes a local change for a shared one.
+- Every shared entry has a stable id and a revision. An update or delete names
+  the revision it read; a stale revision is `memory_conflict`, not last-writer
+  wins. Wall-clock timestamps order display only.
+- Titles, bodies, types, capacities and threat scans apply in every domain.
+  Automatic session context carries titles only, never bodies.
+- `scope: shared` exists only while the space carries a shared store.
+  `scope: both` keeps its pre-shared meaning: private global and project only.
+  An omitted list/read scope searches every available domain.
+- Read-only shared memory can be read but not mutated. The check is in the
+  store boundary, not only in UI visibility.
+- Host global and project memory is never imported or mounted into a space by
+  this module. A shared domain is a separate source the user attached.
 
 ### Why memory follows app-data symlinks
 
@@ -204,127 +229,22 @@ A pass is recorded when it ends, and the agent or the user may save or correct
 entries before anyone looks at the panel. Restoring the snapshot alone would
 undo that work too.
 
-### Why document validation precedes entry sanitization
+### Why shared entries are files rather than a second memory.json
 
-The sanitizer tolerates malformed individual entries. Applying that tolerance
-to a missing or non-array collection would treat corrupt storage as an empty
-store and let the next save overwrite it. Rejecting the document preserves its
-bytes for recovery while keeping legacy-entry tolerance.
+A source can be written by several OpenChamber installations and spaces.
+Whole-file read-modify-write with process-local locks loses updates. Per-entry
+files let unrelated ids merge, and revisions plus tombstones give conflict and
+deletion semantics without trusting clocks or a single JSON rewrite.
 
-### Why the action layer lives beside the store
+### Why the shared lock is a directory
 
-The control service already owns sessions, schedules and the browser; memory
-shares none of that machinery and needs only the same envelope.
+The same folder may be seen by independent server processes and containers.
+`mkdir` is an atomic claim on the supported filesystems, and a stale lock is
+removed by age. A process-local promise lock remains correct for the private
+single-file stores.
 
-### Why project scope comes from the session directory and never from the model
+### Why updates require a revision
 
-Letting the agent name a project id would let a memory learned in one checkout
-be filed against another, which the user would have no way to notice.
-
-### Why a directory resolves to its primary worktree
-
-A session in a worktree carries the worktree's own path. Keying memory by that
-path filed the memory under a project the panel never reads: it was written,
-stored and invisible. Every worktree of a repository shares one project memory,
-which is also what the user means by "this project". A directory that is itself
-a configured project is taken as-is before the git lookup, because a user may
-register a worktree as a project in its own right and that choice wins over the
-git topology.
-
-### Why the scope is a query parameter and each route parses its own body
-
-Global and project memory are one resource with two homes, so one set of
-handlers resolves `?scope=global` or `?scope=project&projectId=...`. A project
-request without an id is rejected rather than falling back to global, which
-would write project facts into every other project. The body parser is attached
-per route because the generic OpenCode proxy needs an unread request stream, so
-`core-routes` parses only an explicit allowlist of path prefixes; a route that
-forgets it sees `req.body` as undefined and rejects every write as a malformed
-body.
-
-### Why one gate covers the whole surface
-
-The settings toggle disables the feature, not just its UI: with memory off these
-routes must not read or write the store, or a stale client keeps editing memory
-the user believes is turned off. The setting is awaited because it is read from
-disk; testing the returned promise for truthiness leaves the gate permanently
-open. A disabled answer carries `disabled: true` because a missing entry answers
-404 too, and a client that could not tell them apart would report a deleted
-memory as the whole feature being switched off. The tool lives in the managed
-OpenCode child and disappears only when that child restarts, so the action layer
-checks the same setting itself: otherwise writes land on disk while the panel is
-hidden and the index that carries them is suppressed.
-
-### Why the panel reads both scopes in one response
-
-The panel always shows the two scopes together, and two requests would let one
-render while the other is still loading, which reads as memory that has gone
-missing. The dreaming record travels without its snapshot: the panel shows one
-line and an undo, never the entries as they were.
-
-### Why read matches a title and treats scope as optional
-
-The session index lists titles only, so requiring an id would force a list call
-before every read just to translate what the agent can already see. Scope decides
-everything for a write, because a fact filed globally reaches every project, but
-on a read it is only which drawer to open, and demanding it turned a legible
-request into an error the model had to recover from. Omitted, both stores are
-searched, project first: when both hold the same title, the one about this
-codebase is the one being asked about. A store that failed to read answers 503,
-never "no such memory", because the agent would otherwise store the fact a
-second time.
-
-### Why a restatement replaces and a related entry is only reported
-
-Two entries are the same memory when 75% of the incoming wording is already in
-the stored one; short entries, under four meaningful words, fall back to
-exact-title matching because below that overlap is noise ("use bun" and "use npm"
-share half their tokens). The threshold is high because merging two genuinely
-different memories destroys one silently, which is far worse than a
-near-duplicate the user can see and delete. Entries sharing 40% of their wording
-are reported as related: a reversed decision is phrased too differently to count
-as a duplicate, and a false match costs the agent one line to ignore. The report
-travels in the save answer because the agent still knows then whether the new
-entry reverses an old one; left to a later tidy-up, both entries reach every
-session in between and contradict each other. The restatement check runs before
-the capacity limit because replacing an entry does not grow the store, and a
-full store must still be able to correct itself.
-
-### Why a save answer is a summary and not the stored text
-
-Handing the model what it just wrote invites it to find something to improve and
-re-save; the confirmation is where a save is seen to have worked, not the store.
-The answer says `replaced` plainly so the agent does not report storing a second
-memory when it corrected one it already had.
-
-### Why a full store's error names its entries
-
-A bare "full" leaves the agent with a dead end, when the useful move — merge the
-overlapping entries, drop the stale ones, then retry — is one only it can judge.
-
-### Why writes reject an over-long body and reads clamp it
-
-A silent slice returned success for a body that was never stored, and the store
-then read back as a memory the agent never wrote. Reads stay tolerant of entries
-written by older builds that truncated at a shorter limit, or hand-edited past
-it, because failing on an old over-long body would look like memory loss. Only
-writes enforce the limit, so the asymmetry never widens. A missing or
-non-string body is reported as `body is required`, never as an over-long body.
-
-### Why injection detection is a pattern list and never deletes
-
-Memory is the one place where text from outside settles permanently: a line
-saved from a page rides into every session in every project, where an injection
-anywhere else lives for one conversation. Patterns run on every write and every
-read, and a classifier there would cost more than the whole feature; that buys
-only the blunt cases, which raises the floor rather than closing the door. A
-match stores the entry, keeps it out of what the model is shown and flags it for
-the user, because a silently dropped entry hides the attempt from the only party
-who can judge it.
-
-### Why an announced write cannot fail the action
-
-The agent writes on its own initiative, so without the announcement an open
-panel would learn what was stored only the next time something reloaded. The
-memory is already on disk by then, and a listener that throws must not report
-the write as failed.
+An agent may hold a title and body from an earlier turn while a teammate changed
+the entry. Accepting the write without the revision would silently erase one
+side. A conflict tells the agent to read again; the UI route answers 409.

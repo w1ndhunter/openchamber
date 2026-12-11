@@ -48,6 +48,7 @@ export interface DockerMount {
   Source?: string;
   Destination?: string;
   RW?: boolean;
+  Propagation?: string;
 }
 
 export interface DockerEndpoint {
@@ -63,6 +64,7 @@ export interface DockerNetworkSettings {
 export interface DockerContainerState {
   Running?: boolean;
   ExitCode?: number;
+  StartedAt?: string;
 }
 
 export interface DockerContainerSettings {

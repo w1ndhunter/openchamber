@@ -591,7 +591,7 @@ describe('useComposerSubmission overlapping send (#8939)', () => {
         const space: SpaceEntry = {
             id: SPACE_ID, name: 'Space', placeId: 'docker', machine: null, projectDirectory: DIR,
             projectFolder: { path: DIR, found: true }, directory, state: 'exited', stoppedIdle: false,
-            step: null, failure: null, network: { mode: 'allowlist', domains: [] }, grants: [], access: 'unknown',
+            step: null, failure: null, network: { mode: 'allowlist', domains: [], writes: 'ask', writesScope: 'path' }, grants: [], writeAccess: [], deniedWrites: [], access: 'unknown',
             needsAccess: [], accessFailures: [], damage: null, setup: null,
         };
         const errorToast = spyOn(toast, 'error').mockImplementation(() => 'toast');

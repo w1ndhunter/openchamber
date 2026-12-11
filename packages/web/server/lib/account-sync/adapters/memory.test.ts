@@ -57,6 +57,7 @@ it('syncs healthy scopes while holding both incoming and outgoing deletes for a 
     await a.engine.syncAll();
     await b.engine.syncAll();
     const localPath = a.agentMemoryRuntime.resolveTarget(projectA).filePath;
+    if (localPath === null) throw new Error('A project memory scope has a local file');
     const original = await fs.readFile(localPath);
     await a.agentMemoryRuntime.update(projectA, entry.id, { body: 'An unsent project edit.' });
     await a.engine.syncNamespace('memory', 'pull-only');
@@ -92,6 +93,7 @@ it('keeps the original ordering of an unsent edit across an unreadable round', a
     await a.agentMemoryRuntime.update(globalMemory, entry.id, { body: 'Earlier edit.' });
     await a.engine.syncNamespace('memory', 'pull-only');
     const file = a.agentMemoryRuntime.resolveTarget(globalMemory).filePath;
+    if (file === null) throw new Error('A global memory scope has a local file');
     const saved = await fs.readFile(file);
     await fs.writeFile(file, '{invalid');
     time = 3;

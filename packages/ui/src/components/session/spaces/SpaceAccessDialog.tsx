@@ -1,3 +1,17 @@
+/**
+ * The grant dialog of an isolated space (journey step 4): model keys per provider,
+ * the domains the space may reach, the writes the user allowed or denied, and the attempts its
+ * gatekeeper refused, each opened from here. Every grant goes through the host at once; nothing
+ * is saved at the end. A grant cannot be taken back (decision 4), so opened domains show without
+ * a remove button; a write decision can, which returns that method to asking.
+ *
+ * The journal lives in the gatekeeper's memory only: it holds nothing from before the last start,
+ * and the dialog says so, so that an empty list never reads as "the agent tried nothing" when the
+ * record is simply gone. It is read when the dialog opens and on "Refresh", never polled.
+ *
+ * Mounted once by the main layout, opened from the space's group and the session header; never in
+ * VS Code (decision 16).
+ */
 
 import React from 'react';
 
@@ -9,16 +23,18 @@ import { MobileOverlayPanel } from '@/components/ui/MobileOverlayPanel';
 import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import { useI18n, type I18nKey } from '@/lib/i18n';
 import { getCurrentIntlLocale } from '@/lib/i18n/intl';
-import { blockedAttemptsOf, isDomainName, providerAccessOf, type BlockReason } from '@/lib/spaces/space-access';
+import { blockedAttemptsOf, isDomainName, isWriteMethod, providerAccessOf, type BlockReason } from '@/lib/spaces/space-access';
 import { SPACE_LOGIN_ONLY_PROVIDERS } from '@/lib/spaces/model-access';
-import { grantSpaceAccess, providerGrantOf, type SpaceEntry } from '@/lib/spaces/spaces-api';
+import { changeSpaceNetwork, grantSpaceAccess, providerGrantOf, type SpaceEntry, type SpaceWriteMethod, type SpaceWriteScope } from '@/lib/spaces/spaces-api';
+import WriteScopeChoice from './WriteScopeChoice';
 import { runSpaceAction, spaceMenuActionsOf } from '@/lib/spaces/space-repair';
 import { refreshSpacesJourney, useSpacesStore } from '@/lib/spaces/spaces-store';
 import { useUIStore } from '@/stores/useUIStore';
 import { ModelKeySource } from './ModelKeySource';
 import { defaultKeySource, isAccessChoiceComplete, modelGrantOf, usableHostLoginOf, useSpaceHostLogins, useSpaceModelProviders, type HostLoginOffer, type KeySourceChoice, type SpaceModelProviderOption } from './spaceModelKeys';
 import { failureOfError, spaceFailureText } from './spaceFailureText';
-import { useOpenSpaceDomain, useSpaceJournal } from './spaceNetwork';
+import { SpaceEnvironmentSection } from './SpaceEnvironmentSection';
+import { useApproveSpaceWrites, useClearSpaceDenial, useOpenSpaceDomain, useRevokeSpaceWrites, useSpaceJournal } from './spaceNetwork';
 
 const REASON_TEXT = {
   not_on_list: 'spaces.access.reason.notOnList',
@@ -27,6 +43,7 @@ const REASON_TEXT = {
   address_not_name: 'spaces.access.reason.addressNotName',
   port: 'spaces.access.reason.port',
   always_refused: 'spaces.access.reason.alwaysRefused',
+  method: 'spaces.access.reason.method',
   too_many: 'spaces.access.reason.tooMany',
   other: 'spaces.access.reason.other',
 } satisfies Record<BlockReason, I18nKey>;
@@ -189,7 +206,97 @@ const NetworkSection: React.FC<{ entry: SpaceEntry; domains: ReturnType<typeof u
   );
 };
 
-const BlockedSection: React.FC<{ entry: SpaceEntry; journal: ReturnType<typeof useSpaceJournal>; domains: ReturnType<typeof useOpenSpaceDomain> }> = ({ entry, journal, domains }) => {
+/** One method a user decided about: a chip that takes the decision back and returns it to asking. */
+const DecisionChip: React.FC<{ method: SpaceWriteMethod; kind: 'allowed' | 'denied'; busy: boolean; disabled: boolean; title: string; onClick: () => void }> = ({ method, kind, busy, disabled, title, onClick }) => (
+  <button
+    type="button"
+    className="oc-tile-inset inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 font-mono typography-micro text-foreground transition-colors hover:bg-interactive-hover focus-visible:bg-interactive-hover disabled:pointer-events-none disabled:opacity-60"
+    title={title}
+    aria-label={title}
+    disabled={disabled}
+    onClick={onClick}
+  >
+    {method}
+    <span className="inline-flex size-3 shrink-0 items-center justify-center" aria-hidden="true">
+      {busy ? <Icon name="loader-4" className="h-3 w-3 animate-spin" /> : <span className={kind === 'denied' ? 'text-muted-foreground' : undefined}>{kind === 'denied' ? '↺' : '×'}</span>}
+    </span>
+  </button>
+);
+
+/**
+ * The user's standing answers about writes, kept in the record and not in the journal, so they
+ * stay visible and reversible after a stop, a restart or an eviction. One row per destination:
+ * allowed methods go out, denied ones are refused, and taking either back returns it to asking.
+ */
+const WritesSection: React.FC<{ entry: SpaceEntry; revokes: ReturnType<typeof useRevokeSpaceWrites>; denials: ReturnType<typeof useClearSpaceDenial> }> = ({ entry, revokes, denials }) => {
+  const { t } = useI18n();
+  const [changingScope, setChangingScope] = React.useState(false);
+  const [scopeError, setScopeError] = React.useState<string | null>(null);
+  const hosts = [...new Set([...entry.writeAccess, ...entry.deniedWrites].map((rule) => rule.host))].sort();
+  const changeScope = async (writesScope: SpaceWriteScope) => {
+    setChangingScope(true);
+    setScopeError(null);
+    try {
+      await changeSpaceNetwork(entry.id, { writesScope });
+      await refreshSpacesJourney().catch(() => undefined);
+    } catch (failure) {
+      if (!(failure instanceof Error)) throw failure;
+      setScopeError(spaceFailureText(t, failureOfError(failure)));
+    } finally {
+      setChangingScope(false);
+    }
+  };
+  return (
+    <div className="space-y-2">
+      {entry.network ? <WriteScopeChoice value={entry.network.writesScope} onChange={(scope) => void changeScope(scope)} disabled={changingScope} /> : null}
+      {scopeError ? <p className="typography-meta text-status-error">{scopeError}</p> : null}
+      <p className="typography-meta text-muted-foreground">{t('spaces.access.writes.intro')}</p>
+      {hosts.length === 0 ? <p className="typography-meta text-muted-foreground">{t('spaces.access.writes.empty')}</p> : (
+        <ul className="space-y-2">
+          {hosts.map((host) => {
+            // A host-wide entry and each exact-path entry are independent answers, in both lists.
+            const rows = ['allowed', 'denied'] as const;
+            return (
+              <li key={host} className="space-y-1">
+                <div className="font-mono typography-meta text-foreground break-all">{host}</div>
+                {rows.flatMap((kind) => {
+                  const list = kind === 'allowed' ? entry.writeAccess : entry.deniedWrites;
+                  return list.filter((rule) => rule.host === host).sort((left, right) => (left.path ?? '').localeCompare(right.path ?? '')).map((rule) => {
+                    const path = rule.path;
+                    const keyOf = (method: string) => `${host}:${path ?? ''}:${method}`;
+                    return (
+                      <div key={`${kind}:${path ?? ''}`} className="flex flex-wrap items-center gap-1.5">
+                        <span className="typography-micro text-muted-foreground">
+                          {path ? <span dir="ltr" className="font-mono text-foreground">{path}</span> : t(kind === 'allowed' ? 'spaces.access.blocked.opened' : 'spaces.access.writes.denied')}
+                        </span>
+                        {rule.methods.map((method) => (
+                          <DecisionChip
+                            key={`${kind}:${method}`}
+                            method={method}
+                            kind={kind}
+                            busy={kind === 'allowed' ? revokes.revoking === keyOf(method) : denials.clearing === keyOf(method)}
+                            disabled={kind === 'allowed' ? revokes.revoking !== null : denials.clearing !== null}
+                            title={t(kind === 'allowed' ? 'spaces.access.writes.revokeMethod' : 'spaces.access.writes.clearDenial', { method })}
+                            onClick={() => void (kind === 'allowed' ? revokes.revoke(host, method, path) : denials.clear(host, method, rule.methods.filter((kept) => kept !== method), path))}
+                          />
+                        ))}
+                        {(kind === 'allowed' ? revokes.error : denials.error)?.key.startsWith(`${host}:${path ?? ''}:`) ? (
+                          <span className="typography-micro text-status-error">{(kind === 'allowed' ? revokes.error : denials.error)?.text}</span>
+                        ) : null}
+                      </div>
+                    );
+                  });
+                })}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+};
+
+const BlockedSection: React.FC<{ entry: SpaceEntry; journal: ReturnType<typeof useSpaceJournal>; domains: ReturnType<typeof useOpenSpaceDomain>; writes: ReturnType<typeof useApproveSpaceWrites> }> = ({ entry, journal, domains, writes }) => {
   const { t } = useI18n();
   if (entry.state !== 'running') return <p className="typography-meta text-muted-foreground">{t('spaces.access.blocked.stopped')}</p>;
   if (journal.state.kind === 'loading') return <p className="typography-meta text-muted-foreground">{t('spaces.access.blocked.loading')}</p>;
@@ -210,19 +317,24 @@ const BlockedSection: React.FC<{ entry: SpaceEntry; journal: ReturnType<typeof u
           {attempts.map((attempt) => {
             const opened = allowlist?.includes(attempt.host) ?? false;
             const canOpen = attempt.reason === 'not_on_list' && allowlist !== null && isDomainName(attempt.host);
+            const method = attempt.reason === 'method' && isWriteMethod(attempt.method) ? attempt.method : null;
+            const approved = method !== null && entry.writeAccess.some((entryAccess) => entryAccess.host === attempt.host && entryAccess.methods.includes(method));
+            const writeKey = method === null ? null : `${attempt.host}:${method}`;
             const last = formatJournalTime(attempt.last);
             return (
-              <li key={`${attempt.reason}:${attempt.host}:${attempt.port}`} className="flex items-start gap-2">
+              <li key={`${attempt.reason}:${attempt.host}:${attempt.port}:${attempt.method}`} className="flex items-start gap-2">
                 <div className="min-w-0 flex-1">
                   {attempt.host === ''
                     ? <div className="typography-meta text-foreground">{t('spaces.access.blocked.unreadableHost')}</div>
                     : <div className="font-mono typography-meta text-foreground break-all">{attempt.reason === 'port' ? `${attempt.host}:${attempt.port}` : attempt.host}</div>}
                   <div className="typography-micro text-muted-foreground">
+                    {method ? `${method} · ` : null}
                     {t(REASON_TEXT[attempt.reason], { port: attempt.port })}
                     {' · '}
                     {attempt.count === 1 ? t('spaces.access.blocked.countSingle', { time: last }) : t('spaces.access.blocked.countPlural', { count: attempt.count, time: last })}
                   </div>
                   {domains.error?.domain === attempt.host ? <div className="typography-micro text-status-error">{domains.error.text}</div> : null}
+                  {writeKey !== null && writes.error?.key === writeKey ? <div className="typography-micro text-status-error">{writes.error.text}</div> : null}
                 </div>
                 {canOpen ? (
                   opened
@@ -231,6 +343,16 @@ const BlockedSection: React.FC<{ entry: SpaceEntry; journal: ReturnType<typeof u
                       <Button variant="outline" size="xs" className="shrink-0 gap-1" disabled={domains.opening !== null} onClick={() => void domains.open(attempt.host)}>
                         {domains.opening === attempt.host ? <Icon name="loader-4" className="h-3 w-3 animate-spin" /> : null}
                         {t('spaces.access.openDomain')}
+                      </Button>
+                    )
+                ) : null}
+                {method !== null ? (
+                  approved
+                    ? <span className="shrink-0 typography-micro text-muted-foreground">{t('spaces.access.blocked.approved')}</span>
+                    : (
+                      <Button variant="outline" size="xs" className="shrink-0 gap-1" disabled={writes.approving !== null} onClick={() => void writes.approve(attempt.host, method)}>
+                        {writes.approving === writeKey ? <Icon name="loader-4" className="h-3 w-3 animate-spin" /> : null}
+                        {t('spaces.access.allowMethod', { method })}
                       </Button>
                     )
                 ) : null}
@@ -273,10 +395,16 @@ const SpaceAccessBody: React.FC<{ entry: SpaceEntry; focusProviderId: string | n
   const running = entry.state === 'running';
   const journal = useSpaceJournal(entry.id, running);
   const domains = useOpenSpaceDomain(entry.id);
+  const writes = useApproveSpaceWrites(entry.id);
+  const revokes = useRevokeSpaceWrites(entry.id);
+  const denials = useClearSpaceDenial(entry.id);
   return (
     <div className="space-y-5 pe-3">
       <p className="typography-meta text-muted-foreground">{t('spaces.access.intro')}</p>
       {!running ? <StoppedNotice spaceId={entry.id} /> : null}
+      <Section title={t('spaces.create.environment.label')}>
+        <SpaceEnvironmentSection entry={entry} />
+      </Section>
       <Section title={t('spaces.access.models.label')}>
         {providers.length === 0 ? <p className="typography-meta text-muted-foreground">{t('spaces.create.access.noneAvailable')}</p> : (
           <div className="space-y-3">
@@ -289,6 +417,9 @@ const SpaceAccessBody: React.FC<{ entry: SpaceEntry; focusProviderId: string | n
       <Section title={t('spaces.access.network.label')}>
         <NetworkSection entry={entry} domains={domains} />
       </Section>
+      <Section title={t('spaces.access.writes.label')}>
+        <WritesSection entry={entry} revokes={revokes} denials={denials} />
+      </Section>
       <Section
         title={t('spaces.access.blocked.label')}
         action={running ? (
@@ -298,7 +429,7 @@ const SpaceAccessBody: React.FC<{ entry: SpaceEntry; focusProviderId: string | n
           </Button>
         ) : null}
       >
-        <BlockedSection entry={entry} journal={journal} domains={domains} />
+        <BlockedSection entry={entry} journal={journal} domains={domains} writes={writes} />
       </Section>
     </div>
   );

@@ -17,6 +17,7 @@ import { ChatInput } from '../ChatInput';
 import { ConversationContext } from '@/components/dictation/ConversationContext';
 import { BackgroundConversation, VoiceDestination } from './BackgroundConversation';
 import { PermissionDock } from '../PermissionDock';
+import { SpaceApprovalDock } from '../SpaceApprovalDock';
 import { FormDock } from '../FormDock';
 import { MessageSelectionBar } from '../messageSelection/MessageSelectionBar';
 import { useChatColumnActions } from '../chatColumnSession';
@@ -100,6 +101,10 @@ const ReadOnlyComposer: React.FC<{
         <>
             <PermissionDock
                 sessionId={sessionId}
+                directory={directory}
+                hidden={false}
+            />
+            <SpaceApprovalDock
                 directory={directory}
                 hidden={false}
             />

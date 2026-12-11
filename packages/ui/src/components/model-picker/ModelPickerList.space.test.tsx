@@ -26,7 +26,9 @@ const anthropic = { kind: 'model' as const, id: 'anthropic', provider: 'anthropi
 const openai = { ...anthropic, id: 'openai', provider: 'openai' };
 const space = (change: Partial<SpaceEntry> = {}): SpaceEntry => ({
   id: ID, name: 'Fix login', placeId: 'docker', machine: null, projectDirectory: '/home/me/app', projectFolder: { path: '/home/me/app', found: true },
-  directory: DIRECTORY, state: 'running', stoppedIdle: false, step: null, failure: null, network: { mode: 'allowlist', domains: [] },
+  directory: DIRECTORY, state: 'running', stoppedIdle: false, step: null, failure: null, network: { mode: 'allowlist', domains: [], writes: 'ask', writesScope: 'path' },
+  writeAccess: [],
+  deniedWrites: [],
   grants: [anthropic], access: 'granted', needsAccess: [], accessFailures: [], damage: null, setup: null, ...change,
 });
 const providers: ModelPickerProvider[] = [

@@ -10,10 +10,11 @@ import { asNonEmptyString } from '../shared/guards.js';
 import { projectConfigFileStemOf } from '../projects/project-id.js';
 import { findThreatPattern } from './threat-patterns.js';
 import { resolveWriteTarget, withJsonTargets, writeJsonAtomic } from '../shared/atomic-json.js';
+import { createSharedMemoryStore, SHARED_MEMORY_LIMITS } from './shared-store.js';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { isMemoryRecord, isMemoryText, isMemoryTimestamp, isMemoryType } from './contracts.js';
-import type { MemoryDocument, MemoryEntry, MemoryRecord, MemoryScope, MemoryTarget, MemoryWriteInput } from './contracts.js';
+import type { MemoryDocument, MemoryEntry, MemoryRecord, MemoryScope, MemoryTarget, MemoryWriteInput, SharedMemoryStatus } from './contracts.js';
 
 interface MemoryRuntimeDependencies {
   fsPromises: Pick<typeof import('node:fs/promises'), 'readFile' | 'mkdir' | 'writeFile' | 'rename' | 'rm' | 'realpath' | 'lstat' | 'readlink' | 'chmod' | 'stat'>;
@@ -22,12 +23,15 @@ interface MemoryRuntimeDependencies {
   userConfigRoot: string;
   createId?: () => string;
   storageIdOf?: (projectId: string) => string;
+  /** A space with an attached environment source receives its shared memory folder and mode from the host. */
+  sharedRoot?: string | null;
+  sharedMode?: string | null;
 }
 
 interface ResolvedMemoryTarget {
   scope: MemoryScope;
   key: string;
-  filePath: string;
+  filePath: string | null;
 }
 
 const count = z.number().int().nonnegative().catch(0);
@@ -94,6 +98,8 @@ interface DreamPass {
 interface MemoryMutationContext {
   origin?: 'user';
   sessionId?: string;
+  revision?: unknown;
+  removed?: string[];
 }
 
 const isMemoryOrContextDocument = (value: MemoryRecord) => 'entries' in value || 'notes' in value
@@ -167,7 +173,11 @@ const clampLength = (value: string, maxLength: number) => {
   return value.length > maxLength ? value.slice(0, maxLength) : value;
 };
 
-const limitForScope = (scope: MemoryScope) => (scope === 'global' ? GLOBAL_MEMORY_MAX_ITEMS : PROJECT_MEMORY_MAX_ITEMS);
+const limitForScope = (scope: MemoryScope) => {
+  if (scope === 'global') return GLOBAL_MEMORY_MAX_ITEMS;
+  if (scope === 'shared') return SHARED_MEMORY_LIMITS.entries;
+  return PROJECT_MEMORY_MAX_ITEMS;
+};
 
 const sanitizeEntries = (value: unknown[], now: number, scope: MemoryScope) => {
   const result: MemoryEntry[] = [];
@@ -194,6 +204,7 @@ const sanitizeEntries = (value: unknown[], now: number, scope: MemoryScope) => {
     };
     if (findThreatPattern(`${title}\n${body}`)) sanitized.flagged = true;
     if (sessionId) sanitized.sessionId = sessionId;
+    if (typeof entry.revision === 'number' && Number.isSafeInteger(entry.revision) && entry.revision > 0) sanitized.revision = entry.revision;
     result.push(sanitized);
   }
 
@@ -208,6 +219,18 @@ const hasRandomUuid = (value: Crypto | undefined): value is Crypto => (
 
 export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
   const { fsPromises, path, projectsDirPath, userConfigRoot, createId, storageIdOf = (projectId: string) => projectId } = deps;
+  // A space with an attached environment source receives this folder from the host. The mode is
+  // `read` or `write`; the source never becomes a second private global store.
+  const sharedRoot = String(deps.sharedRoot ?? process.env.OPENCHAMBER_SPACE_SHARED_MEMORY_DIR ?? '').trim();
+  const sharedMode = String(deps.sharedMode ?? process.env.OPENCHAMBER_SPACE_SHARED_MEMORY_MODE ?? '').trim();
+  // Every change is recorded as an operation the host replays against the source on a sync.
+  const sharedStore = sharedRoot ? createSharedMemoryStore({ root: sharedRoot, mode: sharedMode, recordOperations: true }) : null;
+
+  /** The shared store, for the paths that are only taken with one attached. */
+  const attachedSharedStore = () => {
+    if (!sharedStore) throw new Error('Shared memory is not attached to this space');
+    return sharedStore;
+  };
 
   const idFactory = createId
     ? createId
@@ -246,7 +269,16 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     if (target?.scope === 'project') {
       return projectTargetOf(sanitizeProjectId(storageIdOf(sanitizeProjectId(target.projectId))));
     }
+    if (target?.scope === 'shared' && sharedStore) {
+      return { scope: 'shared', key: 'shared', filePath: null };
+    }
     throw new Error('scope is required');
+  };
+
+  /** Shared memory has no file of ours: it lives in the folder the host delivered. */
+  const localFileOf = (resolved: ResolvedMemoryTarget) => {
+    if (resolved.filePath === null) throw new Error('Shared memory has no local file');
+    return resolved.filePath;
   };
 
   const readJson = async (filePath: string) => {
@@ -283,11 +315,21 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     }
   };
 
-  const withMemoryWrite = <T>(resolved: ResolvedMemoryTarget, mutate: () => Promise<T>) =>
-    withWriteLock(resolved.key, () => withJsonTargets(fsPromises, [resolved.filePath], mutate));
+  const withMemoryWrite = <T>(resolved: ResolvedMemoryTarget, mutate: () => Promise<T>) => (resolved.scope === 'shared'
+    ? attachedSharedStore().withLock(mutate) as Promise<T>
+    : withWriteLock(resolved.key, () => withJsonTargets(fsPromises, [localFileOf(resolved)], mutate)));
 
   const readResolved = async (resolved: ResolvedMemoryTarget, strict = false, forWrite = false): Promise<MemoryDocument> => {
-    const stored = await readJson(resolved.filePath);
+    if (resolved.scope === 'shared') {
+      // Detached is not empty: a caller must not read "no shared memory" as authoritative.
+      if (await attachedSharedStore().mode() === 'off') throw new Error('Shared memory is detached from this space');
+      const stored = await attachedSharedStore().read();
+      return {
+        version: MEMORY_VERSION,
+        entries: sanitizeEntries(stored.entries, Date.now(), 'shared'),
+      };
+    }
+    const stored = await readJson(localFileOf(resolved));
 
     if (!stored.missing) {
       if (!stored.value || !Array.isArray(stored.value.entries)) {
@@ -307,8 +349,14 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
   const read = async (target: MemoryTarget) => readResolved(resolveTarget(target));
   const readSyncEntries = async (target: MemoryTarget) => readResolved(resolveTarget(target), true);
 
+  // For shared memory only `removed` deletes: an entry missing from `entries` for any other reason,
+  // one the read could not take, is never turned into a deletion everybody would receive.
   const write = async (resolved: ResolvedMemoryTarget, entries: MemoryEntry[], context?: MemoryMutationContext, beforeCommit?: () => Promise<void>, onCommitted?: () => void) => {
-    await writeJsonAtomic(fsPromises, resolved.filePath, JSON.stringify({ version: MEMORY_VERSION, entries }, null, 2),
+    if (resolved.scope === 'shared') {
+      await attachedSharedStore().writeEntries(entries, { removed: context?.removed ?? [] });
+      return;
+    }
+    await writeJsonAtomic(fsPromises, localFileOf(resolved), JSON.stringify({ version: MEMORY_VERSION, entries }, null, 2),
       beforeCommit ? 'pinned' : 'follow', undefined, beforeCommit);
     onCommitted?.();
     for (const listener of listeners) listener(context?.origin ? { origin: context.origin } : undefined);
@@ -332,6 +380,28 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     });
   };
 
+  const withStoreLock = <T>(resolved: ResolvedMemoryTarget, work: () => Promise<T>): Promise<T> => (resolved.scope === 'shared'
+    ? attachedSharedStore().withLock(work) as Promise<T>
+    : withWriteLock(resolved.key, work));
+
+  const requireSharedWrite = async (resolved: ResolvedMemoryTarget) => {
+    if (resolved.scope !== 'shared') return;
+    const mode = await attachedSharedStore().mode();
+    if (mode === 'write') return;
+    const error = new Error(mode === 'read' ? 'Shared memory is read-only in this space' : 'Shared memory is not writable in this space') as Error & { status?: number };
+    error.status = 403;
+    throw error;
+  };
+
+  const requireRevision = (resolved: ResolvedMemoryTarget, value: unknown) => {
+    if (resolved.scope !== 'shared') return;
+    if (!Number.isSafeInteger(value) || (value as number) < 1) {
+      const error = new Error('A shared memory update needs the revision returned by memory.list or memory.read') as Error & { status?: number };
+      error.status = 400;
+      throw error;
+    }
+  };
+
   const create = async (target: MemoryTarget, value: MemoryWriteInput) => {
     const resolved = resolveTarget(target);
     const title = clampLength(asNonEmptyString(value?.title) || '', MEMORY_TITLE_MAX_LENGTH);
@@ -341,12 +411,15 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     const body = clampLength(isMemoryText(value?.body) ? value.body : '', MEMORY_BODY_MAX_LENGTH).trim();
     if (!title) throw new Error('title is required');
     if (!body) throw new Error('body is required');
+    await requireSharedWrite(resolved);
 
     return withMemoryWrite(resolved, async () => {
       const now = Date.now();
       const current = await readResolved(resolved, false, true);
 
-      const existing = findSupersededEntry(current.entries, title, body);
+      // Shared memory merges by id instead: a wording match there could belong to another writer,
+      // and revisioned rewriting is what keeps that safe.
+      const existing = resolved.scope === 'shared' ? null : findSupersededEntry(current.entries, title, body);
       if (existing) {
         const updated = {
           ...existing,
@@ -382,6 +455,7 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
       };
       if (findThreatPattern(`${title}\n${body}`)) entry.flagged = true;
       if (sessionId) entry.sessionId = sessionId;
+      if (resolved.scope === 'shared') entry.revision = 1;
       const related = findRelatedEntries(current.entries, title, body);
       const entries = [entry, ...current.entries];
       await write(resolved, entries);
@@ -390,6 +464,7 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
   };
 
   const update = async (target: MemoryTarget, memoryId: string | undefined, patch: MemoryWriteInput, context?: MemoryMutationContext) => {
+    const resolved = resolveTarget(target);
     const id = asNonEmptyString(memoryId);
     if (!id) throw new Error('memoryId is required');
 
@@ -409,12 +484,20 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     const body = hasBody ? clampLength(patchBody, MEMORY_BODY_MAX_LENGTH).trim() : null;
     if (hasTitle && !title) throw new Error('title is required');
     if (hasBody && !body) throw new Error('body is required');
+    await requireSharedWrite(resolved);
+    requireRevision(resolved, patch?.expectedRevision);
 
     return mutateMemory(target, context, async (resolved, save) => {
       const current = await readResolved(resolved, false, true);
       const existing = current.entries.find((entry) => entry.id === id);
       if (!existing) {
         return null;
+      }
+      if (resolved.scope === 'shared' && existing.revision !== patch.expectedRevision) {
+        const error = new Error('This shared memory changed since it was read; read it again and retry') as Error & { status?: number; code?: string };
+        error.status = 409;
+        error.code = 'memory_conflict';
+        throw error;
       }
 
       const updated = {
@@ -424,6 +507,7 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
       if (title !== null) updated.title = title;
       if (body !== null) updated.body = body;
       if (hasType) updated.type = patchType;
+      if (resolved.scope === 'shared') updated.revision = (existing.revision ?? 0) + 1;
       delete updated.flagged;
       if (findThreatPattern(`${updated.title}\n${updated.body}`)) updated.flagged = true;
       const entries = current.entries.map((entry) => (entry.id === id ? updated : entry));
@@ -432,9 +516,12 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     });
   };
 
-  const remove = async (target: MemoryTarget, memoryId: string | undefined, context?: MemoryMutationContext) => {
+  const remove = async (target: MemoryTarget, memoryId: string | undefined, context: MemoryMutationContext = {}) => {
+    const resolved = resolveTarget(target);
     const id = asNonEmptyString(memoryId);
     if (!id) throw new Error('memoryId is required');
+    await requireSharedWrite(resolved);
+    requireRevision(resolved, context.revision);
 
     return mutateMemory(target, context, async (resolved, save) => {
       const current = await readResolved(resolved, false, true);
@@ -442,30 +529,72 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
       if (!existing) {
         return { deleted: false, entries: current.entries };
       }
+      if (resolved.scope === 'shared' && existing.revision !== context.revision) {
+        const error = new Error('This shared memory changed since it was read; read it again and retry') as Error & { status?: number; code?: string };
+        error.status = 409;
+        error.code = 'memory_conflict';
+        throw error;
+      }
       const entries = current.entries.filter((entry) => entry.id !== id);
-      await save(entries, existing, null);
+      if (resolved.scope === 'shared') {
+        await write(resolved, entries, { ...context, removed: [id] });
+      } else {
+        await save(entries, existing, null);
+      }
       return { deleted: true, entries };
     });
   };
 
+  /**
+   * Both scopes at once, for the session index. A failure in one scope must not
+   * hide the other: losing the project half should not also erase what the
+   * agent knows about the user.
+   */
   const readAll = async (projectId: string | null) => {
+    const sharedStatus = sharedStore ? await readSharedStatus().catch(() => null) : null;
+    // Memory off, or detached, is no shared memory at all: not a failed read, and not empty either.
+    const sharedOn = sharedStore !== null && sharedStatus?.mode !== 'off';
     const settled = await Promise.allSettled([
       read({ scope: 'global' }),
       projectId ? read({ scope: 'project', projectId }) : Promise.resolve(createEmptyMemory()),
+      sharedOn ? read({ scope: 'shared' }) : Promise.resolve(createEmptyMemory()),
     ]);
 
     return {
+      sharedStatus,
       global: settled[0].status === 'fulfilled' ? settled[0].value.entries : [],
       project: settled[1].status === 'fulfilled' ? settled[1].value.entries : [],
+      shared: settled[2].status === 'fulfilled' ? settled[2].value.entries : [],
       globalFailed: settled[0].status === 'rejected',
       projectFailed: settled[1].status === 'rejected',
+      sharedFailed: sharedOn && settled[2].status === 'rejected',
+      sharedAvailable: sharedOn,
+      sharedReadOnly: sharedStore !== null && sharedStatus?.mode !== 'write',
     };
   };
 
-  const dreamStatePath = (resolved: ResolvedMemoryTarget) => path.join(path.dirname(resolved.filePath), 'memory-dream.json');
+  /**
+   * Where shared memory stands, as the agent should say it: the mode, the changes that wait for a
+   * sync, and what the host reported at the last one (synced, offline, conflicted).
+   */
+  const readSharedStatus = async (): Promise<SharedMemoryStatus | null> => {
+    if (!sharedStore) return null;
+    const [mode, pending, reported] = await Promise.all([sharedStore.mode(), sharedStore.pendingOperations(), sharedStore.status()]);
+    const conflicts = Array.isArray(reported?.conflicts) ? reported.conflicts.length : 0;
+    let state = 'synced';
+    if (mode === 'off') state = 'off';
+    else if (conflicts > 0) state = 'conflicted';
+    else if (reported?.state === 'offline') state = 'offline';
+    else if (pending.length > 0) state = 'pending';
+    else if (mode === 'read') state = 'read_only';
+    else if (!reported) state = 'pending';
+    return { mode, state, pending: pending.length, conflicts, syncedAt: asNonEmptyString(reported?.at) };
+  };
+
+  const dreamStatePath = (resolved: ResolvedMemoryTarget) => path.join(path.dirname(localFileOf(resolved)), 'memory-dream.json');
 
   const resolveDreamBinding = async (resolved: ResolvedMemoryTarget): Promise<DreamBinding | null> => {
-    const memoryFile = await resolveWriteTarget(fsPromises, resolved.filePath);
+    const memoryFile = await resolveWriteTarget(fsPromises, localFileOf(resolved));
     let stateFile = dreamStatePath(resolved);
     const current = await readJson(stateFile);
     if (!current.missing) {
@@ -646,15 +775,17 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     const source = projectTargetOf(sanitizeProjectId(sourceKey));
     const target = projectTargetOf(sanitizeProjectId(targetKey));
     if (source.key === target.key) return;
+    const sourceFile = localFileOf(source);
+    const targetFile = localFileOf(target);
     const sourceDreamPath = dreamStatePath(source);
     const targetDreamPath = dreamStatePath(target);
-    const files = [source.filePath, target.filePath, sourceDreamPath, targetDreamPath];
+    const files = [sourceFile, targetFile, sourceDreamPath, targetDreamPath];
     await withWriteLock(target.key, () => withWriteLock(source.key, () => withJsonTargets(fsPromises, files, async () => {
-      const from = await readJson(source.filePath);
+      const from = await readJson(sourceFile);
       if (!from.missing) {
-        if (!from.value || !Array.isArray(from.value.entries)) throw new Error(`Stored agent memory ${source.filePath} is malformed`);
-        const into = await readJson(target.filePath);
-        if (!into.missing && (!into.value || !Array.isArray(into.value.entries))) throw new Error(`Stored agent memory ${target.filePath} is malformed`);
+        if (!from.value || !Array.isArray(from.value.entries)) throw new Error(`Stored agent memory ${sourceFile} is malformed`);
+        const into = await readJson(targetFile);
+        if (!into.missing && (!into.value || !Array.isArray(into.value.entries))) throw new Error(`Stored agent memory ${targetFile} is malformed`);
         const now = Date.now();
         const byId = new Map<string, MemoryEntry>();
         for (const entry of [...sanitizeEntries(from.value.entries, now, 'project'), ...sanitizeEntries(Array.isArray(into.value?.entries) ? into.value.entries : [], now, 'project')]) {
@@ -669,17 +800,17 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
       if (!parsed.success) return;
       const { memoryFile, ...state } = parsed.data;
       const link = await fsPromises.lstat(sourceDreamPath);
-      if (memoryFile ? memoryFile !== await resolveWriteTarget(fsPromises, source.filePath) : link.isSymbolicLink()) return;
+      if (memoryFile ? memoryFile !== await resolveWriteTarget(fsPromises, sourceFile) : link.isSymbolicLink()) return;
       const stat = link.isSymbolicLink() ? await fsPromises.stat(sourceDreamPath) : link;
       const adoptedState = memoryFile ? state : { ...state, snapshot: null, after: null };
       await writeJsonAtomic(fsPromises, targetDreamPath, JSON.stringify({
-        version: MEMORY_VERSION, ...adoptedState, memoryFile: await resolveWriteTarget(fsPromises, target.filePath),
+        version: MEMORY_VERSION, ...adoptedState, memoryFile: await resolveWriteTarget(fsPromises, targetFile),
       }, null, 2), 'follow', stat.mode & 0o7777);
       if (link.isFile()) await fsPromises.rm(sourceDreamPath);
     })));
   };
 
-  return { read, readAll, create, update, remove, importEntry, readSyncEntries, subscribe, resolveTarget, readDreamState, getDreamBinding, matchesDreamBinding, beginDreamPass, endDreamPass, assertDreamMayCreate, recordDream, undoDream, adoptProjectMemory };
+  return { read, readAll, readSharedStatus, create, update, remove, importEntry, readSyncEntries, subscribe, resolveTarget, readDreamState, getDreamBinding, matchesDreamBinding, beginDreamPass, endDreamPass, assertDreamMayCreate, recordDream, undoDream, adoptProjectMemory, sharedAvailable: sharedStore !== null };
 };
 
 export type AgentMemoryRuntime = ReturnType<typeof createAgentMemoryRuntime>;
