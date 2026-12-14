@@ -24,7 +24,7 @@ import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import { useI18n } from '@/lib/i18n';
 import { isRememberableWrite } from '@/lib/spaces/space-access';
 import { approvalsOfDirectory, useSpaceApprovalsStore } from '@/lib/spaces/space-approvals';
-import { spaceIdOfDirectory } from '@/lib/spaces/space-route';
+import { spaceIdOfLocation } from '@/lib/locations/location';
 import { decideSpaceApproval } from '@/lib/spaces/spaces-api';
 import { refreshSpacesJourney, useSpacesStore } from '@/lib/spaces/spaces-store';
 import { failureOfError, spaceFailureText } from '@/components/session/spaces/spaceFailureText';
@@ -49,7 +49,7 @@ const SpaceApprovalDockView: React.FC<SpaceApprovalDockProps> = ({ directory, hi
   const [answering, setAnswering] = React.useState<string | null>(null);
   const [error, setError] = React.useState<{ key: string; text: string } | null>(null);
 
-  const spaceId = spaceIdOfDirectory(directory ?? null);
+  const spaceId = spaceIdOfLocation(directory ?? null);
   const waiting = React.useMemo(() => approvalsOfDirectory(requests, directory), [requests, directory]);
 
   if (hidden || spaceId === null || waiting.length === 0) return null;
