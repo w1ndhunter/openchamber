@@ -241,6 +241,7 @@ describe('space routes', () => {
       ['invalid_environment_source', 400], ['environment_source_unsafe', 400], ['environment_source_too_large', 400], ['environment_source_unavailable', 502],
       ['environment_source_missing', 404], ['environment_memory_unavailable', 502], ['environment_memory_off', 409], ['environment_memory_read_only', 409], ['environment_memory_conflict', 409],
       ['space_remove_incomplete', 502], ['docker_command_failed', 502], ['code_out_failed', 502],
+      ['space_gatekeeper_too_old', 409], ['grant_id_taken', 409],
     ];
     for (const [code, status] of cases) {
       answerFailure(res, new SpaceError(code, `about ${code}`, { step: 'x' }));

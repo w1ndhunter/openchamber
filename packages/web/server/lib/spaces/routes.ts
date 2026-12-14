@@ -121,6 +121,8 @@ const STATUS_BY_CODE = new Map([
   ['chats_not_saved', 409],
   ['invalid_machine', 400],
   ['place_has_spaces', 409],
+  ['space_gatekeeper_too_old', 409],
+  ['grant_id_taken', 409],
 ]);
 
 export const answerFailure = (res: Response, cause: unknown) => {

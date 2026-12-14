@@ -166,6 +166,20 @@ describe('createSpacesHost', () => {
     await place.remove(id);
   });
 
+  it('ends the approval watches when it closes, and starts none for work already in flight', async () => {
+    const place = createMemoryPlace();
+    const host = createSpacesHost({ dataDir: temporary(), place, listProjectDirectories: async () => ['/home/me/project'], logger: { warn: () => {} } });
+    hosts.push(host);
+    const { id } = await host.manager.createSpace({ placeId: 'memory', projectDirectory: '/home/me/project', name: 'Watch' });
+    await host.journey.startSpace(id);
+    const exec = vi.spyOn(place, 'exec');
+    host.close();
+    // A list or a follow suspended when the host closed: it must start nothing on the old journey.
+    host.journey.syncApprovalWatches([{ id, state: 'running' }]);
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(exec).not.toHaveBeenCalled();
+  });
+
   it('carries the journey and its places, and takes no upgrade before the forwarder is made', async () => {
     const place = createMemoryPlace();
     const host = createSpacesHost({ dataDir: temporary(), place, listProjectDirectories: async () => ['/home/me/project'], logger: { warn: () => {} } });

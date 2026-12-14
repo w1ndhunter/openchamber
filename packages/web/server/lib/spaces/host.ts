@@ -303,11 +303,13 @@ export function createSpacesHost({
     await listing;
     return known.spaces;
   };
-  const spaceIds = async () => (await knownSpaces()).map((space) => space.id);
 
   const follow = async () => {
-    const ids = await spaceIds();
-    events?.sync(ids, { paused: await unreachableIds() });
+    const spaces = await knownSpaces();
+    // The approval watches follow the list too: a space that idle-stopped or crashed while no
+    // client was looking must stop its poll, and a running one must have its prompts announced.
+    journey.syncApprovalWatches(spaces);
+    events?.sync(spaces.map((space) => space.id), { paused: await unreachableIds() });
   };
   const refresh = () => {
     known = { spaces: known.spaces, readAt: -Infinity };
@@ -479,6 +481,9 @@ export function createSpacesHost({
       ? 'A directory under /spaces/ belongs to an isolated space and is named in the query or the directory header of a request to it'
       : null),
     close: () => {
+      // A host replaced as the Docker machine changes leaves no watch polling a gatekeeper it no
+      // longer reaches, and work already in flight must not make one after this.
+      journey.close();
       if (followTimer !== null) clearTimer(followTimer);
       followTimer = null;
       if (keepTimer !== null) clearTimer(keepTimer);
