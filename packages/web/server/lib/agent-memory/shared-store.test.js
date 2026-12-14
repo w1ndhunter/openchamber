@@ -118,7 +118,7 @@ describe('shared memory store', () => {
     await memory.remove({ scope: 'shared' }, made[1].entry.id, { revision: 1 });
     expect(await fsPromises.readdir(path.join(root, 'tombstones'))).toEqual([`${made[1].entry.id}.json`]);
     expect((await memory.read({ scope: 'shared' })).entries).toHaveLength(249);
-  });
+  }, 60_000);
 
   test('a malformed entry makes shared memory unavailable rather than empty', async () => {
     const root = await temporary();

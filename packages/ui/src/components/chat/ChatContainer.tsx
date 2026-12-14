@@ -22,7 +22,7 @@ import { WorkStatusPanel } from './work-status/WorkStatusPanel';
 import { TimelineDialog } from './TimelineDialog';
 import { FormDockModeContext, resolveFormDockMode, resolveFormsInChat } from './formsInChat';
 import { ChatColumnProviders } from './column/ChatColumnProviders';
-import { spaceIdOfDirectory } from '@/lib/spaces/space-route';
+import { spaceIdOfLocation } from '@/lib/locations/location';
 import { endSpaceTurn } from '@/lib/spaces/spaces-api';
 import { ChatViewport } from './column/ChatViewport';
 import { ComposerSlot } from './column/ComposerSlot';
@@ -132,7 +132,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
         workingBefore.current = { sessionId: currentSessionId, working: sessionIsWorking };
         if (!active || sessionIsWorking) return;
         if (previous.sessionId !== currentSessionId || !previous.working) return;
-        const spaceId = spaceIdOfDirectory(effectiveSessionDirectory);
+        const spaceId = spaceIdOfLocation(effectiveSessionDirectory);
         if (spaceId === null) return;
         void endSpaceTurn(spaceId).catch(() => undefined);
     }, [active, currentSessionId, effectiveSessionDirectory, sessionIsWorking]);
