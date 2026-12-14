@@ -141,7 +141,8 @@ export const RENDER_PAGE_GUIDANCE = "The openchamber_render tool draws an HTML p
  * newest entries, the ones most likely to matter, mid-title and unannounced.
  */
 const buildMemoryBlock = ({ global, project, shared = [], enabled = false, complete = false }: MemoryIndex) => {
-  if (global.length === 0 && project.length === 0 && shared.length === 0) {    if (!enabled) return '';
+  if (global.length === 0 && project.length === 0 && shared.length === 0) {
+    if (!enabled) return '';
     return complete
       ? `${MEMORY_SAVE_GUIDANCE}\n\nNothing is stored yet.`
       : MEMORY_SAVE_GUIDANCE;

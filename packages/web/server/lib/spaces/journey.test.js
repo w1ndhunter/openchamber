@@ -61,7 +61,9 @@ const journeyWith = ({ readHostLogin = null, hostProviders = undefined, hostCata
   // real long poll is. The quiet answer is a promise that never settles and holds no timer.
   const approvalQueue = [...waitingApprovals];
   const approvalWaits = [];
-  const quiet = new Promise(() => {});
+  // A wait the test can end, so a watch that keeps polling can be told from one that stopped.
+  let releaseApprovalWait = () => {};
+  const quiet = new Promise((resolve) => { releaseApprovalWait = resolve; });
   const gatekeeper = {
     setNetwork: async (spaceId, network) => { calls.push(['setNetwork', spaceId, network]); fail('setNetwork'); },
     setWrites: async (spaceId, entries) => { calls.push(['setWrites', spaceId, entries]); fail('setWrites'); heldWrites.set(spaceId, entries); },
@@ -229,7 +231,7 @@ const journeyWith = ({ readHostLogin = null, hostProviders = undefined, hostCata
     logger,
     now: () => new Date(clock.time),
   });
-  return { journey, place, records, calls, events, changes, manager, spaceOpenCode, releaseCodeIn, releaseCodeOut, releaseReady, releaseLoginRow, gatekeeper, approvalWaits, dataDir, idle, defaultMode, userTaskTitles, clock };
+  return { journey, place, records, calls, events, changes, manager, spaceOpenCode, releaseCodeIn, releaseCodeOut, releaseReady, releaseLoginRow, releaseApprovalWait, gatekeeper, approvalWaits, dataDir, idle, defaultMode, userTaskTitles, clock };
 };
 
 const REQUEST = { projectDirectory: PROJECT, name: ' Fix login ', start: 'uncommitted', network: NETWORK };
@@ -1303,6 +1305,71 @@ describe('the journey: writes waiting for the user', () => {
     expect(made.calls.filter(([name]) => name === 'decideApproval')).toEqual([]);
   });
 
+  it('stops watching a space that exited on its own, and asks its gatekeeper no more', async () => {
+    const made = await ready();
+    expect(await until(() => made.approvalWaits.some((wait) => wait.spaceId === made.id))).toBe(true);
+    // An idle stop, a crash or a `docker stop`: the gatekeeper is gone with the space, so the wait
+    // it holds never answers, and a watch that keeps polling would run a failing exec every second.
+    const { list } = made.place;
+    made.place.list = async () => (await list()).map((space) => ({ ...space, state: 'exited', stoppedIdle: true, gatekeeperRunning: false }));
+    made.approvalWaits.length = 0;
+    await made.journey.listSpaces();
+    made.releaseApprovalWait();
+    await sleep(1_200);
+    expect(made.approvalWaits).toEqual([]);
+  });
+
+  it('stops watching a space whose machine went away, and one whose watch a failed start never made comes back', async () => {
+    const away = await ready();
+    expect(await until(() => away.approvalWaits.some((wait) => wait.spaceId === away.id))).toBe(true);
+    const { list: listAway } = away.place;
+    away.place.list = async () => (await listAway()).map((space) => ({ ...space, state: 'unreachable', gatekeeperRunning: false }));
+    away.approvalWaits.length = 0;
+    await away.journey.listSpaces();
+    away.releaseApprovalWait();
+    await sleep(1_200);
+    expect(away.approvalWaits).toEqual([]);
+
+    // A start that failed after the container came up: the follow finds it running with no watch.
+    const back = await ready();
+    const { list: listBack } = back.place;
+    back.place.list = async () => (await listBack()).map((space) => ({ ...space, state: 'exited', gatekeeperRunning: false }));
+    await back.journey.listSpaces();
+    back.approvalWaits.length = 0;
+    back.place.list = listBack;
+    // A list is older than its own per-space work, so it only stops watches; the follow starts them.
+    await back.journey.listSpaces();
+    expect(back.approvalWaits).toEqual([]);
+    back.journey.syncApprovalWatches([{ id: back.id, state: 'running' }]);
+    expect(await until(() => back.approvalWaits.some((wait) => wait.spaceId === back.id))).toBe(true);
+  });
+
+  it('starts no watch while the switch is being turned off', async () => {
+    const { journey, place, approvalWaits, releaseApprovalWait, id } = await ready();
+    approvalWaits.length = 0;
+    const stop = place.stop;
+    let release = () => {};
+    const held = new Promise((resolve) => { release = resolve; });
+    place.stop = async (spaceId) => { await held; return stop(spaceId); };
+    // The list still says the space runs while its stop is under way; a follow lands in that window.
+    const off = journey.stopAllSpaces();
+    journey.syncApprovalWatches([{ id, state: 'running' }]);
+    releaseApprovalWait();
+    release();
+    await off;
+    await sleep(1_200);
+    expect(approvalWaits).toEqual([]);
+  });
+
+  it('stops every watch when the host closes', async () => {
+    const { journey, approvalWaits, releaseApprovalWait } = await ready();
+    approvalWaits.length = 0;
+    journey.stopApprovalWatches();
+    releaseApprovalWait();
+    await sleep(1_200);
+    expect(approvalWaits).toEqual([]);
+  });
+
   it('watches the spaces that are already running when the host starts', async () => {
     const made = journeyWith({ waitingApprovals: [waiting] });
     const { id } = await made.journey.createSpace(REQUEST);
@@ -1393,6 +1460,22 @@ describe('the journey: grants', () => {
     // One token per host: granting the same site again changes its value, not its number.
     await journey.grantAccess(id, { ...jira, secret: { kind: 'typed', value: KEY } });
     expect(records.read(id).record.grants.filter((grant) => grant.kind === 'http')).toHaveLength(2);
+  });
+
+  it('never gives the gatekeeper a protected host whose id a server already holds', async () => {
+    const { journey, calls, records, id } = await ready({ hostEnvironment: { ATLASSIAN_API_TOKEN: ENV_KEY } });
+    const jiraId = `http-${crypto.createHash('sha256').update('jiradg.atlassian.net').digest('hex').slice(0, 16)}`;
+    // A shared environment names a server with the id the protected host would take.
+    const server = { kind: 'mcp', id: jiraId, upstream: 'https://mcp.example.com/mcp', header: 'authorization', secret: { kind: 'typed', value: KEY } };
+    await journey.grantAccess(id, server);
+    calls.splice(0);
+
+    const jira = { kind: 'http', host: 'jiradg.atlassian.net', username: 'person@example.com', secret: { kind: 'env', name: 'ATLASSIAN_API_TOKEN' } };
+    await expect(journey.grantAccess(id, jira)).rejects.toMatchObject({ code: 'grant_id_taken' });
+    // The refusal comes before the credential goes out: nothing changed at the gatekeeper.
+    expect(calls.filter(([name]) => name === 'addHttpGrant' || name === 'addGrant')).toEqual([]);
+    expect(records.read(id).record.grants.map((grant) => grant.kind)).toEqual(['mcp']);
+    expect((await journey.listSpaces({ access: true }))[0]).toMatchObject({ needsAccess: [] });
   });
 
   it('refuses a protected host on a gatekeeper from before it, and one whose name a server already uses', async () => {
@@ -1860,6 +1943,39 @@ describe('the journey: grants', () => {
     calls.splice(0);
     await journey.restoreLostGrants();
     expect(calls.filter(([name]) => name === 'setWrites')).toEqual([]);
+  });
+
+  it('closes a rule the record no longer holds, and repairs a path-scoped one, when the host starts', async () => {
+    const { journey, calls, records, id } = await ready();
+    await journey.approveWrites(id, { host: 'api.github.com', methods: ['POST'] });
+    // The record lost the approval: `records.update` failed after the gatekeeper had already taken it.
+    records.update(id, { writeAccess: [] });
+    calls.splice(0);
+    await journey.restoreLostGrants();
+    expect(calls.filter(([name]) => name === 'setWrites')).toEqual([['setWrites', id, []]]);
+
+    // A rule for one path is not the same as one for the whole host, and the record's is sent.
+    await journey.approveWrites(id, { host: 'api.github.com', methods: ['POST'], path: '/a' });
+    records.update(id, { writeAccess: [{ host: 'api.github.com', methods: ['POST'] }] });
+    calls.splice(0);
+    await journey.restoreLostGrants();
+    expect(calls.filter(([name]) => name === 'setWrites')).toEqual([['setWrites', id, [{ host: 'api.github.com', methods: ['POST'] }]]]);
+  });
+
+  it('says nothing to a gatekeeper whose record the host could not read', async () => {
+    const { journey, calls, records, id } = await ready();
+    await journey.approveWrites(id, { host: 'api.github.com', methods: ['POST'] });
+    // A corrupt or missing record says nothing about what the user approved; it must not read as
+    // "the user approved nothing" and wipe the rules the gatekeeper still holds.
+    const read = records.read;
+    records.read = () => ({ status: 'unreadable', record: null });
+    calls.splice(0);
+    try {
+      await journey.restoreLostGrants();
+    } finally {
+      records.read = read;
+    }
+    expect(calls.map(([name]) => name)).toEqual([]);
   });
 
   it('leaves a stopped space, a space without grants and a gatekeeper that does not answer alone when the host starts', async () => {

@@ -690,6 +690,8 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
     for (const space of spaces) {
       if (space.state !== 'running' || busy.has(space.id)) continue;
       const record = records.read(space.id).record;
+      // A record the host could not read says nothing, least of all "the user approved nothing".
+      if (record === null) continue;
       let policy;
       try {
         policy = await gatekeeper.readPolicy(space.id);
@@ -700,10 +702,10 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
       // The method approvals and denials are said again too: a host that died between the start
       // and the `setWrites` leaves a gatekeeper that allows no write the user already approved,
       // and one that asks again for a destination the user already refused.
-      const summary = (list: WriteRule[]) => list.map((entry) => `${entry.host}:${[...entry.methods].sort().join(',')}`).sort().join('|');
+      const summary = (list: WriteRule[]) => list.map((entry) => `${entry.host}:${entry.path ?? ''}:${[...entry.methods].sort().join(',')}`).sort().join('|');
       const sayRules = async (field: 'writeAccess' | 'deniedWrites', held: WriteRule[]) => {
         const wanted = record?.[field] ?? [];
-        if (wanted.length === 0 || summary(held) === summary(wanted)) return;
+        if (summary(held) === summary(wanted)) return;
         try {
           await exclusive(space.id, () => (field === 'writeAccess'
             ? gatekeeper.setWrites(space.id, wanted)
@@ -832,6 +834,9 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
     for (const space of spaces) {
       if (space.state === 'exited' && space.gatekeeperRunning === true && !pending.has(space.id)) stopStrayGatekeeper(space.id);
     }
+    // A list can be older than its own per-space work: a space stopped meanwhile must not have a
+    // watch started against a gatekeeper that is gone. The host's follow starts them.
+    syncApprovalWatches(spaces, { start: false });
     const waiting = new Map(Array.from(pending.values(), (entry) => [entry.id, describePending(entry)]));
     const merged = listed.map((space) => waiting.get(space.id) ?? space);
     const known = new Set(listed.map((space) => space.id));
@@ -866,6 +871,20 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
     return result;
   };
 
+  /** Ends every watch: the switch going off, or a host replaced as the Docker machine changes. */
+  const stopApprovalWatches = () => {
+    for (const spaceId of Array.from(approvalWatches.keys())) stopApprovalWatch(spaceId);
+  };
+
+  /**
+   * Ends the watches and refuses every later one. The host is gone, so a list or a follow that was
+   * already in flight when it closed must not make a watch on the journey it no longer drives.
+   */
+  const close = () => {
+    closing = true;
+    stopApprovalWatches();
+  };
+
   /** Ends the watch for a space's waiting writes; a stop, a remove or a restart ends one. */
   const stopApprovalWatch = (spaceId: string) => {
     const watch = approvalWatches.get(spaceId);
@@ -881,6 +900,8 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
    * watch begins at zero and a wait from before it is announced again.
    */
   const watchApprovals = (spaceId: string) => {
+    // A start that was under way when the switch went off must not make a watch either.
+    if (closing) return;
     stopApprovalWatch(spaceId);
     const watch: { stopped: boolean } = { stopped: false };
     approvalWatches.set(spaceId, watch);
@@ -914,6 +935,26 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
       }
     };
     loop().catch(() => {});
+  };
+
+  /**
+   * Makes the watches match the spaces: one for every running space that has none, and none for a
+   * space that is stopped, gone or unreachable. Called by the host's 15 s follow, so a space that
+   * idle-stopped or crashed while no client was looking stops its failing poll without a request,
+   * and a start that failed after the container came up gets its prompts back at the next tick.
+   */
+  const syncApprovalWatches = (spaces: ReadonlyArray<{ id: string; state: string }>, { start = true }: { start?: boolean } = {}) => {
+    // While the switch is being turned off the watches were stopped on purpose; a list or a follow
+    // that runs during the stop must not make them again.
+    if (closing) return;
+    const running = new Set(spaces.filter((space) => space.state === 'running').map((space) => space.id));
+    for (const spaceId of Array.from(approvalWatches.keys())) {
+      if (!running.has(spaceId)) stopApprovalWatch(spaceId);
+    }
+    if (!start) return;
+    for (const spaceId of running) {
+      if (!approvalWatches.has(spaceId) && !busy.has(spaceId)) watchApprovals(spaceId);
+    }
   };
 
   /** Watches every running space, for a host that starts while spaces already run. */
@@ -1124,6 +1165,7 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
     if (current.status !== 'ok') throw new SpaceError('space_record_unreadable', 'The host\'s record of this space cannot be read, so a grant could not be remembered. Remove the space and create it again.');
     let grant: Grant;
     let window: { upstream: string; header: string | null; secret: string | null; headers?: CustomDefinition['headers'] } | null;
+    let httpSecret: string | null = null;
     let login: StoredLogin | null = null;
     if (asked.kind === 'custom') {
       const definition = await hostProviders.read(asked.provider, current.record.repository);
@@ -1160,17 +1202,7 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
       const id = `http-${crypto.createHash('sha256').update(host).digest('hex').slice(0, 16)}`;
       grant = { kind: 'http', id, host, username: asked.username, source };
       window = null;
-      try {
-        await gatekeeper.addHttpGrant(spaceId, { id, host, username: asked.username, secret });
-      } catch (error) {
-        const details = error instanceof SpaceError ? error.details : null;
-        const status = details && typeof details === 'object' ? (details as { status?: unknown }).status : undefined;
-        // A gatekeeper started before protected sites answers 404: only a restart writes the new program.
-        if (status === 404) {
-          throw new SpaceError('space_gatekeeper_too_old', 'This space\'s network filter is from before protected sites. Restart the space, then add the site.');
-        }
-        throw new SpaceError('gatekeeper_refused', `The network filter refused the protected host: ${errorSummary(error)}`);
-      }
+      httpSecret = secret;
     } else {
       grant = { kind: 'domain', id: `open-${crypto.randomBytes(6).toString('hex')}`, upstream: asked.upstream };
       window = { upstream: grant.upstream, header: null, secret: null };
@@ -1187,6 +1219,21 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
       throw new SpaceError('grant_id_taken', `A grant of this space already uses the name ${grant.id}. Remove that grant, or ask the source to rename its server.`);
     }
     if (grant.kind !== 'login' && replaced?.kind === 'login') await spaceOpenCode.removeLogin(spaceId, grantProvider(grant));
+    // The credential goes out only once nothing can refuse the grant any more: a guard above must
+    // never leave the gatekeeper holding a protected host the record does not know.
+    if (grant.kind === 'http' && httpSecret !== null) {
+      try {
+        await gatekeeper.addHttpGrant(spaceId, { id: grant.id, host: grant.host, username: grant.username, secret: httpSecret });
+      } catch (error) {
+        const details = error instanceof SpaceError ? error.details : null;
+        const status = details && typeof details === 'object' ? (details as { status?: unknown }).status : undefined;
+        // A gatekeeper started before protected sites answers 404: only a restart writes the new program.
+        if (status === 404) {
+          throw new SpaceError('space_gatekeeper_too_old', 'This space\'s network filter is from before protected sites. Restart the space, then add the site.');
+        }
+        throw new SpaceError('gatekeeper_refused', `The network filter refused the protected host: ${errorSummary(error)}`);
+      }
+    }
     if (window !== null && grant.kind !== 'http') await gatekeeper.addGrant(spaceId, { id: grant.id, ...window });
     const grants = [...current.record.grants.filter((entry) => entry.id !== grant.id), grant];
     if (records.update(spaceId, { grants }).status !== 'ok') {
@@ -1464,7 +1511,7 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
     const preparing = Array.from(pending.values()).filter((entry) => entry.state === 'preparing');
     if (preparing.length > 0) throw new SpaceError('space_preparing', `${preparing.length === 1 ? 'A space is' : `${preparing.length} spaces are`} still being made. Wait for that to finish first.`, { spaces: preparing.map((entry) => entry.id) });
     closing = true;
-    for (const spaceId of Array.from(approvalWatches.keys())) stopApprovalWatch(spaceId);
+    stopApprovalWatches();
     let spaces;
     let unavailable;
     try {
@@ -1789,7 +1836,7 @@ export function createSpaceJourney<HostSecret, ArchivedChats>({
   return {
     createSpace, listSpaces, setTaskTitle, startSpace, stopSpace, restartSpace, restartOpenCode, removeSpace, stopAllSpaces, reopen, isIdle,
     grantAccess, sayLogin, readHostLogins, readHostCustomProviders, readHostCatalogProviders: modelGrants.listCatalogProviders, openDomain,
-    changeWritePolicy, approveWrites, denyWrites, revokeWrites, decideWriteApproval, endSpaceTurn, watchApprovalsOfRunningSpaces,
+    changeWritePolicy, approveWrites, denyWrites, revokeWrites, decideWriteApproval, endSpaceTurn, watchApprovalsOfRunningSpaces, syncApprovalWatches, stopApprovalWatches, close,
     restoreLostGrants, readJournal, previewApply, applySpace, readIdleStopSetting, changeIdleStop, changePermissionDefault, runSetup, readSetup,
     readDisk, cleanUpDisk, pullImage, refreshEnvironment, checkEnvironment, checkEnvironmentSource, configureEnvironment,
     detachEnvironment, syncEnvironmentMemory, readEnvironmentMemory, importEnvironmentMemory };
