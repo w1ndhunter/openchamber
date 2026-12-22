@@ -1910,6 +1910,16 @@ describe('managed agent tool runtime', () => {
     expect(executeAction).toHaveBeenCalledWith('memory.delete', { ...input, action: 'memory.delete' }, undefined, { contextSessionId: 'ses_dream' });
   });
 
+  it('lets a shared memory rewrite and delete name the revision they were read at', async () => {
+    const executeAction = vi.fn(async () => ({}));
+    const { runtime } = await createRuntime({ executeAction });
+    const save = { action: 'save', scope: 'shared', memoryId: 'mem-1', title: 'T', body: 'B', revision: 2 };
+    const remove = { action: 'delete', scope: 'shared', memoryId: 'mem-1', revision: 3 };
+    expect((await runtime.execute({ tool: 'openchamber_memory', input: save, sessionID: 'ses_1' })).ok).toBe(true);
+    expect((await runtime.execute({ tool: 'openchamber_memory', input: remove, sessionID: 'ses_1' })).ok).toBe(true);
+    expect(executeAction.mock.calls.map(([action]) => action)).toEqual(['memory.save', 'memory.delete']);
+  });
+
   it('does not let one tool reach another tool\'s actions', async () => {
     const executeAction = vi.fn(async () => ({}));
     const { runtime } = await createRuntime({ executeAction });
