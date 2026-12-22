@@ -260,7 +260,7 @@ describe.skipIf(!LIVE_DOCKER_ENABLED)('the switch, on the real server (live)', (
   });
 
   const startWith = async (enabled) => {
-    const folder = temporary('openchamber-switch-live-');
+    const folder = fs.mkdtempSync(path.join('/tmp', 'openchamber-switch-live-'));
     folders.push(folder);
     const dataDir = path.join(folder, 'data');
     fs.mkdirSync(dataDir, { recursive: true });

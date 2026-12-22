@@ -7,10 +7,10 @@ import path from 'node:path';
 import { expect } from 'vitest';
 import { z } from 'zod';
 
-import { LABEL_MARKER, LABEL_OWNER, ROLE_GATEKEEPER, ROLE_NETWORK, ROLE_OUTER_NETWORK, ROLE_SPACE, requireOwner, spaceResourceName, toolsKeyFromVolumeName } from '../labels.js';
+import { LABEL_MARKER, LABEL_OWNER, ROLE_GATEKEEPER, ROLE_NETWORK, ROLE_OUTER_NETWORK, ROLE_SPACE, requireOwner, spaceResourceName, toolsResourceName } from '../labels.js';
 import type { CommandOptions } from '../command-contracts.js';
 import { runCommand } from '../run-command.js';
-import { createRegistryToolsSource, readHostToolVersions } from '../tools.js';
+import { createRegistryToolsSource, readHostToolVersions, toolsContentKey } from '../tools.js';
 import type { ToolsSource } from '../tools.js';
 import { SPACE_BASE_IMAGE, createDockerPlace } from './docker.js';
 import { parseInspectOutput } from './docker-wire.js';
@@ -49,10 +49,9 @@ export const upstreamSeenSchema = z.looseObject({
 export const parseUpstreamLog = (log: string) => log.split('\n').filter((line) => line.startsWith('seen ')).map((line) => ({ ...upstreamSeenSchema.parse(JSON.parse(line.slice(5))), line }));
 
 export function createLiveDockerPlace({ toolsSource = createRegistryToolsSource(readHostToolVersions()), dockerHost = LIVE_DOCKER_HOST }: { toolsSource?: ToolsSource; dockerHost?: string | null } = {}) {
-  // A named owner lets a run reuse the tools volume an earlier one filled.
   const owner = LIVE_DOCKER_OWNER === null ? `test-${crypto.randomBytes(6).toString('hex')}` : requireOwner(LIVE_DOCKER_OWNER);
-  const keepsTools = LIVE_DOCKER_OWNER !== null;
-  const keptToolsVolume = (name: string) => keepsTools && toolsKeyFromVolumeName(name, owner) !== null;
+  const keptToolsVolume = LIVE_DOCKER_OWNER === null ? null : toolsResourceName(owner, toolsContentKey(createRegistryToolsSource(readHostToolVersions()), SPACE_BASE_IMAGE));
+  const isKeptToolsVolume = (name: string) => keptToolsVolume !== null && name === keptToolsVolume;
   const connectionsDirectory = dockerHost === null ? null : fs.mkdtempSync(path.join(os.homedir(), '.oc-test-'));
   const connections = dockerHost === null || connectionsDirectory === null ? null : createSshConnections({ dockerHost, directory: connectionsDirectory });
   const placeWith = (source: ToolsSource) => createDockerPlace({ runCommand, dockerPath: 'docker', dockerHost, connections, owner, toolsSource: source });
@@ -79,7 +78,7 @@ export function createLiveDockerPlace({ toolsSource = createRegistryToolsSource(
     for (const listing of LISTINGS) {
       names.push(...(await docker([...listing, ...ownerFilter])).stdout.split('\n').filter(Boolean));
     }
-    return names.filter((name) => !keptToolsVolume(name));
+    return names.filter((name) => !isKeptToolsVolume(name));
   };
 
   const host = {
@@ -225,7 +224,7 @@ require('node:http').createServer((request, response) => {
       await docker(['network', 'rm', network]);
     }
     for (const volume of await host.volumes()) {
-      if (!keptToolsVolume(volume)) await docker(['volume', 'rm', volume]);
+      if (!isKeptToolsVolume(volume)) await docker(['volume', 'rm', volume]);
     }
     expect(await leftovers()).toEqual([]);
     connections?.close();

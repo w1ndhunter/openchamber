@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { configDefaults, defineConfig } from 'vitest/config';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const maxWorkers = Math.max(1, Math.min(4, availableParallelism() - 1));
+const maxWorkers = process.env.OPENCHAMBER_TEST_DOCKER_OWNER ? 1 : Math.max(1, Math.min(4, availableParallelism() - 1));
 
 export default defineConfig({
   resolve: {

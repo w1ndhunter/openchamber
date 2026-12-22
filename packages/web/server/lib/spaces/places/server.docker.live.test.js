@@ -244,6 +244,7 @@ describe.skipIf(!LIVE_DOCKER_ENABLED)('failed tools fill: docker (live)', () => 
   it('rejects the create and leaves no container, network or volume', async () => {
     const neverPublished = createRegistryToolsSource({ ...readHostToolVersions(), webVersion: '0.0.0-never-published' });
     const { place, dispose, host } = createLiveDockerPlace({ toolsSource: neverPublished });
+    const volumesBefore = await host.volumes();
     const spec = { id: createSpaceId(), name: 'Failed fill', project: hashProjectDirectory('/failed/fill'), created: new Date().toISOString(), memoryBytes: 1024 * 1024 * 1024 };
 
     try {
@@ -252,7 +253,7 @@ describe.skipIf(!LIVE_DOCKER_ENABLED)('failed tools fill: docker (live)', () => 
       expect(error.message).toMatch(/0\.0\.0-never-published/);
       expect(error.details).toMatchObject({ rollbackFailures: [], uncertain: false });
       expect(await place.list()).toEqual([]);
-      expect(await host.volumes()).toEqual([]);
+      expect(await host.volumes()).toEqual(volumesBefore);
     } finally {
       // Asserts that nothing with this owner's label is left.
       await dispose();
