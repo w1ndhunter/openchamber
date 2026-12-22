@@ -1,5 +1,3 @@
-/** Shared environment source: schemas, constants and the manifest types shared by inspection and memory sync. */
-
 import os from 'node:os';
 import path from 'node:path';
 

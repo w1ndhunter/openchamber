@@ -1,5 +1,3 @@
-/** Applies a planned environment source into a space and syncs its shared memory with the source. */
-
 import crypto from 'node:crypto';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';

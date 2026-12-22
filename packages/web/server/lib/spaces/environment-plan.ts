@@ -1,5 +1,3 @@
-/** Reads a shared environment source and plans which of its assets travel into a space. */
-
 import crypto from 'node:crypto';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
