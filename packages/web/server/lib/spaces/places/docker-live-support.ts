@@ -7,7 +7,7 @@ import path from 'node:path';
 import { expect } from 'vitest';
 import { z } from 'zod';
 
-import { LABEL_MARKER, LABEL_OWNER, ROLE_GATEKEEPER, ROLE_NETWORK, ROLE_OUTER_NETWORK, ROLE_SPACE, spaceResourceName } from '../labels.js';
+import { LABEL_MARKER, LABEL_OWNER, ROLE_GATEKEEPER, ROLE_NETWORK, ROLE_OUTER_NETWORK, ROLE_SPACE, requireOwner, spaceResourceName } from '../labels.js';
 import type { CommandOptions } from '../command-contracts.js';
 import { runCommand } from '../run-command.js';
 import { createRegistryToolsSource, readHostToolVersions } from '../tools.js';
@@ -18,6 +18,7 @@ import { createSshConnections } from './ssh-connections.js';
 
 export const LIVE_DOCKER_ENABLED = process.env.OPENCHAMBER_TEST_DOCKER === '1';
 const LIVE_DOCKER_HOST = process.env.OPENCHAMBER_TEST_DOCKER_HOST || null;
+const LIVE_DOCKER_OWNER = process.env.OPENCHAMBER_TEST_DOCKER_OWNER || null;
 
 const LISTINGS = [
   ['ps', '--all', '--format', '{{.Names}}'],
@@ -48,7 +49,8 @@ export const upstreamSeenSchema = z.looseObject({
 export const parseUpstreamLog = (log: string) => log.split('\n').filter((line) => line.startsWith('seen ')).map((line) => ({ ...upstreamSeenSchema.parse(JSON.parse(line.slice(5))), line }));
 
 export function createLiveDockerPlace({ toolsSource = createRegistryToolsSource(readHostToolVersions()), dockerHost = LIVE_DOCKER_HOST }: { toolsSource?: ToolsSource; dockerHost?: string | null } = {}) {
-  const owner = `test-${crypto.randomBytes(6).toString('hex')}`;
+  // A named owner lets a run reuse the tools volume an earlier one filled.
+  const owner = LIVE_DOCKER_OWNER === null ? `test-${crypto.randomBytes(6).toString('hex')}` : requireOwner(LIVE_DOCKER_OWNER);
   const connectionsDirectory = dockerHost === null ? null : fs.mkdtempSync(path.join(os.homedir(), '.oc-test-'));
   const connections = dockerHost === null || connectionsDirectory === null ? null : createSshConnections({ dockerHost, directory: connectionsDirectory });
   const placeWith = (source: ToolsSource) => createDockerPlace({ runCommand, dockerPath: 'docker', dockerHost, connections, owner, toolsSource: source });

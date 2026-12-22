@@ -201,6 +201,9 @@ on it cannot go, and then asserts that Docker holds nothing with the owner
 label. Helper containers carry the marker and the owner, so the leftover check
 sees them. `OPENCHAMBER_TEST_DOCKER_HOST=ssh://<machine>` runs every live suite
 against that machine's daemon through the Docker over SSH place.
+`OPENCHAMBER_TEST_DOCKER_OWNER=<owner>` uses that owner instead of a fresh
+random one, so the tools volume an earlier run filled is reused when its
+content key still matches; the owner must not be shared with another run.
 
 Choices a later reader could undo by mistake:
 
