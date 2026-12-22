@@ -380,10 +380,6 @@ export const createAgentMemoryRuntime = (deps: MemoryRuntimeDependencies) => {
     });
   };
 
-  const withStoreLock = <T>(resolved: ResolvedMemoryTarget, work: () => Promise<T>): Promise<T> => (resolved.scope === 'shared'
-    ? attachedSharedStore().withLock(work) as Promise<T>
-    : withWriteLock(resolved.key, work));
-
   const requireSharedWrite = async (resolved: ResolvedMemoryTarget) => {
     if (resolved.scope !== 'shared') return;
     const mode = await attachedSharedStore().mode();

@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import { asNonEmptyString } from '../shared/guards.js';
 import { isMemoryRecord as isRecord } from './contracts.js';
-import type { MemoryChangedEvent, MemoryEntry, MemoryScope, MemoryTarget } from './contracts.js';
+import type { MemoryChangedEvent, MemoryEntry, MemoryTarget } from './contracts.js';
 import type { AgentMemoryRuntime, DreamState } from './runtime.js';
 import type { MemoryIndexMeasurement } from '../session-knowledge/contracts.js';
 import type { createHiddenSessionRegistry } from '../opencode/hidden-sessions.js';
