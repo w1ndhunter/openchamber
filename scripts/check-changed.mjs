@@ -40,6 +40,10 @@ const SIZED_FILE = /^packages\/[^/]+\/.*\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const SIZE_EXEMPT = /(\.(test|spec|vitest|fixture|test-support|bench)\.|\/(__tests__|tests?)\/|\/i18n\/messages\/|\.i18n\.ts$|\.d\.ts$|\.generated\.)/;
 // Checked-in SDK example bundles are build output of the `.ts` beside them; `scripts/examples.test.ts` keeps them in step.
 const SIZE_EXEMPT_BUILT = /^packages\/sdk\/examples\/.*\.js$/;
+// The gatekeeper program is one self-contained CommonJS script: the host writes its text over
+// stdin into the container and runs it with bare node, which has no module resolution for a
+// split, so it cannot be divided across files.
+const SIZE_EXEMPT_SINGLE_SCRIPT = /^packages\/web\/server\/lib\/spaces\/gatekeeper-program\.cjs$/;
 
 const git = (args) => execFileSync('git', args, {
   cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
@@ -133,7 +137,7 @@ const isTypedConversion = ({ file, basePath, baseLines }) => (
  */
 export const findOversizedGrowth = (sizes) => sizes.filter((size) => {
   const { file, baseLines, currentLines } = size;
-  return SIZED_FILE.test(file) && !SIZE_EXEMPT.test(file) && !SIZE_EXEMPT_BUILT.test(file) && !isTypedConversion(size)
+  return SIZED_FILE.test(file) && !SIZE_EXEMPT.test(file) && !SIZE_EXEMPT_BUILT.test(file) && !SIZE_EXEMPT_SINGLE_SCRIPT.test(file) && !isTypedConversion(size)
     && currentLines > SIZE_LIMIT && (baseLines === null || currentLines > baseLines);
 });
 
